@@ -2,7 +2,9 @@ use std::io::prelude::*;
 use std::os::unix::io::AsRawFd;
 use std::time::{Duration, Instant};
 
-#[derive(Debug, Clone)]
+use serde::Serialize;
+
+#[derive(Debug, Clone, Serialize)]
 pub struct Caps {
     pub kitty: bool,
     pub iterm: bool,
@@ -12,39 +14,84 @@ pub struct Caps {
     pub cell_detected: bool,
     pub term: String,
     pub term_program: String,
+    /// Running under tmux or screen (`TMUX` / `STY` is set).
+    pub tmux: bool,
+    /// Running over SSH (`SSH_CONNECTION` / `SSH_TTY` is set).
+    pub ssh: bool,
 }
 
 impl Default for Caps {
     fn default() -> Self {
-        Self {
-            kitty: false,
-            iterm: false,
-            light: false,
-            cell_w: 8,
-            cell_h: 17,
-            cell_detected: false,
-            term: std::env::var("TERM").unwrap_or_default(),
-            term_program: std::env::var("TERM_PROGRAM").unwrap_or_default(),
-        }
+        Self::from_env_lookup(|name| std::env::var(name).ok())
     }
 }
 
 impl Caps {
+    #[allow(dead_code)]
     pub fn aspect(&self) -> f32 {
         self.cell_h as f32 / self.cell_w.max(1) as f32
     }
-}
 
-fn env_truthy(name: &str) -> bool {
-    std::env::var(name)
-        .map(|v| !v.is_empty() && v != "0")
-        .unwrap_or(false)
-}
+    /// Environment heuristics only (no /dev/tty queries). The lookup closure
+    /// lets tests inject variables without mutating process-wide state.
+    pub fn from_env_lookup<F>(lookup: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let term = lookup("TERM").unwrap_or_default();
+        let term_program = lookup("TERM_PROGRAM").unwrap_or_default();
+        let t = term.to_lowercase();
+        let tp = term_program.to_lowercase();
+        let truthy = |name: &str| {
+            lookup(name)
+                .map(|v| !v.is_empty() && v != "0")
+                .unwrap_or(false)
+        };
+        let present = |name: &str| lookup(name).map(|v| !v.is_empty()).unwrap_or(false);
+        let contains = |name: &str, needle: &str| {
+            lookup(name)
+                .map(|v| v.to_lowercase().contains(needle))
+                .unwrap_or(false)
+        };
 
-fn env_contains(name: &str, needle: &str) -> bool {
-    std::env::var(name)
-        .map(|v| v.to_lowercase().contains(needle))
-        .unwrap_or(false)
+        let kitty = t.contains("kitty")
+            || t.contains("ghostty")
+            || t.contains("wezterm")
+            || tp.contains("ghostty")
+            || tp.contains("wezterm")
+            || tp.contains("kitty")
+            || truthy("KITTY_WINDOW_ID")
+            || truthy("WEZTERM_PANE")
+            || truthy("GHOSTTY_RESOURCES_DIR");
+        let iterm = tp.contains("iterm") || contains("LC_TERMINAL", "iterm");
+        let tmux = present("TMUX") || present("STY");
+        let ssh = present("SSH_CONNECTION") || present("SSH_TTY");
+
+        Self {
+            kitty,
+            iterm,
+            light: false,
+            cell_w: 8,
+            cell_h: 17,
+            cell_detected: false,
+            term,
+            term_program,
+            tmux,
+            ssh,
+        }
+    }
+
+    /// JSON object for `--probe --json` with the documented field names
+    /// (kitty/iterm/light/cell_w/cell_h/cell_detected/term/term_program/tmux/ssh).
+    #[allow(dead_code)]
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    #[allow(dead_code)]
+    pub fn to_json_pretty(&self) -> String {
+        serde_json::to_string_pretty(self).unwrap_or_else(|_| "{}".to_string())
+    }
 }
 
 /// Ask the terminal who it is. We talk straight to /dev/tty so that crossterm's
@@ -52,25 +99,8 @@ fn env_contains(name: &str, needle: &str) -> bool {
 pub fn probe() -> Caps {
     let mut caps = Caps::default();
 
-    // Cheap heuristics first.
-    let t = caps.term.to_lowercase();
-    let tp = caps.term_program.to_lowercase();
-    if t.contains("kitty")
-        || t.contains("ghostty")
-        || t.contains("wezterm")
-        || tp.contains("ghostty")
-        || tp.contains("wezterm")
-        || tp.contains("kitty")
-        || env_truthy("KITTY_WINDOW_ID")
-        || env_truthy("WEZTERM_PANE")
-        || env_truthy("GHOSTTY_RESOURCES_DIR")
-    {
-        caps.kitty = true;
-    }
-    if tp.contains("iterm") || env_contains("LC_TERMINAL", "iterm") {
-        caps.iterm = true;
-    }
-    if t == "dumb" || t.is_empty() {
+    // Environment heuristics (kitty/iterm/tmux/ssh) already ran in Default.
+    if caps.term.eq_ignore_ascii_case("dumb") || caps.term.is_empty() {
         eprintln!("ymp: TERM is not set to a usable value (TERM={:?})", caps.term);
     }
 
@@ -320,3 +350,115 @@ pub fn print_caps(caps: &Caps) {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::{BTreeSet, HashMap};
+
+    fn caps_from(vars: &[(&str, &str)]) -> Caps {
+        let map: HashMap<String, String> = vars
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        Caps::from_env_lookup(|name| map.get(name).cloned())
+    }
+
+    #[test]
+    fn env_heuristics_detect_kitty_and_friends() {
+        assert!(caps_from(&[("TERM", "xterm-kitty")]).kitty);
+        assert!(caps_from(&[("TERM_PROGRAM", "Ghostty")]).kitty);
+        assert!(caps_from(&[("TERM_PROGRAM", "WezTerm")]).kitty);
+        assert!(caps_from(&[("KITTY_WINDOW_ID", "1")]).kitty);
+        assert!(caps_from(&[("WEZTERM_PANE", "2")]).kitty);
+        assert!(caps_from(&[("GHOSTTY_RESOURCES_DIR", "/opt/ghostty")]).kitty);
+        assert!(!caps_from(&[("TERM", "xterm-256color")]).kitty);
+        assert!(!caps_from(&[("KITTY_WINDOW_ID", "0")]).kitty);
+    }
+
+    #[test]
+    fn env_heuristics_detect_iterm_and_defaults() {
+        assert!(caps_from(&[("TERM_PROGRAM", "iTerm.app")]).iterm);
+        assert!(caps_from(&[("LC_TERMINAL", "iTerm2")]).iterm);
+        let plain = caps_from(&[("TERM", "xterm-256color")]);
+        assert!(!plain.iterm);
+        assert!(!plain.light);
+        assert_eq!(plain.cell_w, 8);
+        assert_eq!(plain.cell_h, 17);
+        assert!(!plain.cell_detected);
+        assert!(!plain.tmux);
+        assert!(!plain.ssh);
+    }
+
+    #[test]
+    fn env_heuristics_mark_tmux_screen_and_ssh() {
+        assert!(caps_from(&[("TMUX", "/tmp/tmux-501/default,1,0")]).tmux);
+        assert!(caps_from(&[("STY", "1234.pts-0")]).tmux);
+        assert!(caps_from(&[("SSH_CONNECTION", "1.2.3.4 5 6.7.8.9 22")]).ssh);
+        assert!(caps_from(&[("SSH_TTY", "/dev/ttys001")]).ssh);
+
+        let combined = caps_from(&[
+            ("TERM", "screen-256color"),
+            ("TMUX", "/tmp/tmux"),
+            ("SSH_TTY", "/dev/ttys001"),
+        ]);
+        assert!(combined.tmux);
+        assert!(combined.ssh);
+        assert!(!combined.kitty);
+    }
+
+    #[test]
+    fn json_exposes_exactly_the_documented_fields() {
+        let caps = Caps {
+            kitty: true,
+            iterm: false,
+            light: true,
+            cell_w: 9,
+            cell_h: 19,
+            cell_detected: true,
+            term: "xterm-kitty".into(),
+            term_program: "kitty".into(),
+            tmux: true,
+            ssh: false,
+        };
+        let value: serde_json::Value = serde_json::from_str(&caps.to_json()).unwrap();
+        let object = value.as_object().unwrap();
+        let keys: BTreeSet<&str> = object.keys().map(|k| k.as_str()).collect();
+        let expected: BTreeSet<&str> = [
+            "kitty",
+            "iterm",
+            "light",
+            "cell_w",
+            "cell_h",
+            "cell_detected",
+            "term",
+            "term_program",
+            "tmux",
+            "ssh",
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(keys, expected);
+        assert_eq!(object["kitty"], serde_json::json!(true));
+        assert_eq!(object["iterm"], serde_json::json!(false));
+        assert_eq!(object["light"], serde_json::json!(true));
+        assert_eq!(object["cell_w"], serde_json::json!(9));
+        assert_eq!(object["cell_h"], serde_json::json!(19));
+        assert_eq!(object["cell_detected"], serde_json::json!(true));
+        assert_eq!(object["term"], serde_json::json!("xterm-kitty"));
+        assert_eq!(object["term_program"], serde_json::json!("kitty"));
+        assert_eq!(object["tmux"], serde_json::json!(true));
+        assert_eq!(object["ssh"], serde_json::json!(false));
+
+        let pretty: serde_json::Value = serde_json::from_str(&caps.to_json_pretty()).unwrap();
+        assert_eq!(pretty, value);
+    }
+
+    #[test]
+    fn aspect_ratio_uses_cell_dimensions() {
+        let mut caps = Caps::default();
+        caps.cell_w = 8;
+        caps.cell_h = 17;
+        assert!((caps.aspect() - 2.125).abs() < f32::EPSILON);
+    }
+}

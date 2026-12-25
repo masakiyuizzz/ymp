@@ -164,6 +164,7 @@ pub fn run(args: &Args) -> Result<()> {
     Ok(())
 }
 
+#[allow(dead_code)]
 pub fn render(args: &Args, width: u16, height: u16) -> Result<()> {
     let mut caps = Caps::default();
     caps.kitty = matches!(args.graphics, crate::cli::GraphicsArg::Kitty);

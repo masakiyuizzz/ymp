@@ -1,8 +1,8 @@
 [package]
 name = "ymp"
-version = "0.0.1"
+version = "0.0.2"
 edition = "2021"
-license = "MIT"
+license-file = "LICENSE"
 authors = ["masakiyuizzz"]
 repository = "https://github.com/masakiyuizzz/ymp"
 readme = "README.md"
@@ -28,9 +28,15 @@ lofty = "0.22"
 rand = "0.9"
 ratatui = "0.29"
 rustfft = "6.4.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 symphonia = { version = "0.5", features = ["all"] }
+toml_edit = "0.22"
 unicode-width = "0.2"
 walkdir = "2"
+
+[dev-dependencies]
+tempfile = "3"
 
 [profile.release]
 strip = true
