@@ -6,22 +6,26 @@
 
 ymp 0.0.3 is a music player for the macOS terminal: local-first, with a background daemon that keeps playing while the TUI is just a UI you can detach from and reattach to at any time. The interface is rebuilt as "Cloud II": a cover-gallery home, a full-width transport, a full-window stage and three disciplined overlay forms. v0.0.3 adds an optional NetEase Cloud Music online source (off by default, lazily loaded): four sign-in methods, online search and playlist/album/artist browsing, lossless / Hi-Res playback, word-by-word lyrics with translation, caching and downloads. The local library, playback and local lyrics remain intact.
 
-> **Screenshot note**: The images below are offscreen render illustrations of the v0.0.3 "Cloud II" UI (not real terminal captures; fonts and spacing differ slightly per terminal, and the Kitty clef layer is composited with the crisp icon). The remaining legacy files under `docs/*/images/` (`normal` / `s-full` / `setting` / `cli-help` / `tui-help`) are 0.0.2 screenshots kept for history only.
+> **Screenshot note**: The images below are real terminal screenshots of the v0.0.3 "Cloud II" UI (macOS terminal, midnight theme with custom backdrops, 1920×1206 originals compressed to 1600px WebP; the nickname, playlists and tracks come from the demo account). English docs reuse the Chinese screenshots. The remaining legacy files under `docs/en-US/images/` (`normal` / `s-full` / `setting` / `cli-help` / `tui-help`) are 0.0.2 screenshots kept for history only.
 
-## Screenshots
+## Screenshots and promo video
 
-![ymp 0.0.3 home (Cloud II)](docs/en-US/images/home.webp)
+![ymp 0.0.3 local home (Cloud II)](docs/en-US/images/home.webp)
 
-*Home: top bar + three feature cards + cover wall (folders/albums/artists use the clef icon) + full-width transport*
+*Local: top bar + three feature cards + artist cover wall (clef icon) + full-width transport; midnight theme with dual backdrops*
 
-| Stage (`Ctrl+F`) | Online recommended playlists |
+![ymp 0.0.3 NetEase online home (My playlists)](docs/en-US/images/online.webp)
+
+*NetEase: signed-in online home with Daily picks / Personal radio / My playlists cards and a real cover grid*
+
+| Stage (`Ctrl+F`) | Settings › Appearance |
 | --- | --- |
-| ![Stage](docs/en-US/images/stage.webp) | ![Online recommended playlists](docs/en-US/images/online.webp) |
-| *Left: cover, spectrum, metadata, volume / like / quality; right: centred lyrics* | *Online home: recommended playlist grid and sign-in cards* |
+| ![Stage](docs/en-US/images/stage.webp) | ![Settings › Appearance](docs/en-US/images/settings.webp) |
+| *Left: cover, spectrum, metadata, volume / like / quality; right: centred lyrics with fade* | *Theme/language, dual slot backdrops and custom images, eight sliders and live preview* |
 
-![Settings › Playback and equalizer](docs/en-US/images/settings.webp)
+[![ymp 0.0.3 promo video](docs/media/poster.webp)](docs/media/ymp-code-video.mp4)
 
-*Settings › Playback: volume slider and 10-band equalizer (the only entry point)*
+*Promo video (62.5 s, 1920×1080 source transcoded to 1280×720 H.264/AAC, about 2.8 MB, with code-synthesised soundtrack and SFX): [ymp-code-video.mp4](docs/media/ymp-code-video.mp4)*
 
 ## How it works
 

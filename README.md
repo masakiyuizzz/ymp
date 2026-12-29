@@ -6,22 +6,26 @@
 
 ymp 0.0.3 是 macOS 终端里的音乐播放器：本地优先，后台守护进程持续播放，TUI 只是可以随时脱离、重连的界面；界面重构为「云幕 II」——封面馆首页、全宽走带、全屏舞台与三形态弹层。v0.0.3 新增可选的网易云在线源（默认关闭、按需加载）：四种登录方式、在线搜索与歌单/专辑/艺术家浏览、无损 / Hi-Res 播放、逐字歌词与翻译、缓存与下载；本地曲库、播放与本地歌词完整保留。
 
-> **截图说明**：以下为 v0.0.3「云幕 II」离屏渲染示意图（非真实终端抓屏；字体、间距与实际终端略有差异，Kitty 谱号图层以清晰图标合成示意）。`docs/*/images/` 中其余旧截图（`normal` / `s-full` / `setting` / `cli-help` / `tui-help`）为 0.0.2 旧界面，仅作历史文件保留。
+> **截图说明**：以下为 v0.0.3「云幕 II」真实终端截屏（macOS 终端，midnight 主题 + 自定义背景，1920×1206 原图已压缩为 1600px WebP；截图中的昵称、歌单与曲目来自演示账号）。`docs/*/images/` 中其余旧截图（`normal` / `s-full` / `setting` / `cli-help` / `tui-help`）为 0.0.2 旧界面，仅作历史文件保留。
 
-## 界面截图
+## 界面截图与宣传视频
 
-![ymp 0.0.3 首页（云幕 II）](docs/zh-CN/images/home.webp)
+![ymp 0.0.3 本地首页（云幕 II）](docs/zh-CN/images/home.webp)
 
-*首页：顶栏 + 3 张推荐卡 + 馆藏封面墙（文件夹/专辑/艺术家使用谱号图标）+ 全宽走带*
+*本地：顶栏 + 3 张推荐卡 + 艺术家封面墙（谱号图标）+ 全宽走带；midnight 主题与双背景*
 
-| 舞台（`Ctrl+F`） | 在线推荐歌单 |
+![ymp 0.0.3 网易云在线首页（我的歌单）](docs/zh-CN/images/online.webp)
+
+*网易云：已登录在线首页，每日推荐 / 私人漫游 / 我的歌单卡片与真实封面网格*
+
+| 舞台（`Ctrl+F`） | 设置 › 外观 |
 | --- | --- |
-| ![舞台](docs/zh-CN/images/stage.webp) | ![在线推荐歌单](docs/zh-CN/images/online.webp) |
-| *左栏封面/频谱/元信息与音量·收藏·音质；右栏居中歌词* | *在线首页推荐歌单网格与登录门禁卡片* |
+| ![舞台](docs/zh-CN/images/stage.webp) | ![设置 › 外观](docs/zh-CN/images/settings.webp) |
+| *左栏封面/频谱/元数据与音量·收藏·音质；右栏居中歌词与渐隐* | *主题/语言、双槽背景与自定义图、8 条滑条与实时预览* |
 
-![设置 › 播放与均衡器](docs/zh-CN/images/settings.webp)
+[![ymp 0.0.3 宣传视频](docs/media/poster.webp)](docs/media/ymp-code-video.mp4)
 
-*设置 › 播放：音量滑条与 10 段均衡器（唯一入口）*
+*宣传视频（62.5 秒，1920×1080 源转 1280×720 H.264/AAC，约 2.8 MB，含代码合成的配乐与音效）：[ymp-code-video.mp4](docs/media/ymp-code-video.mp4)*
 
 ## 实现简介
 
