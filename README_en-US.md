@@ -23,9 +23,9 @@ ymp 0.0.3 is a music player for the macOS terminal: local-first, with a backgrou
 | ![Stage](docs/en-US/images/stage.webp) | ![Settings › Appearance](docs/en-US/images/settings.webp) |
 | *Left: cover, spectrum, metadata, volume / like / quality; right: centred lyrics with fade* | *Theme/language, dual slot backdrops and custom images, eight sliders and live preview* |
 
-[![ymp 0.0.3 promo video](docs/media/poster.webp)](docs/media/ymp-code-video.mp4)
+https://github.com/user-attachments/assets/8eca8ffa-9ebf-43dd-b6e7-89e9a5c936e0
 
-*Promo video (62.5 s, 1920×1080 source transcoded to 1280×720 H.264/AAC, about 2.8 MB, with code-synthesised soundtrack and SFX): [ymp-code-video.mp4](docs/media/ymp-code-video.mp4)*
+*Promo video (62.5 s, 1280×720 H.264/AAC, with code-synthesised soundtrack and SFX)*
 
 ## How it works
 

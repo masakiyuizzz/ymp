@@ -23,9 +23,9 @@ ymp 0.0.3 是 macOS 终端里的音乐播放器：本地优先，后台守护进
 | ![舞台](docs/zh-CN/images/stage.webp) | ![设置 › 外观](docs/zh-CN/images/settings.webp) |
 | *左栏封面/频谱/元数据与音量·收藏·音质；右栏居中歌词与渐隐* | *主题/语言、双槽背景与自定义图、8 条滑条与实时预览* |
 
-[![ymp 0.0.3 宣传视频](docs/media/poster.webp)](docs/media/ymp-code-video.mp4)
+https://github.com/user-attachments/assets/8eca8ffa-9ebf-43dd-b6e7-89e9a5c936e0
 
-*宣传视频（62.5 秒，1920×1080 源转 1280×720 H.264/AAC，约 2.8 MB，含代码合成的配乐与音效）：[ymp-code-video.mp4](docs/media/ymp-code-video.mp4)*
+*宣传视频（62.5 秒，1280×720 H.264/AAC，含代码合成的配乐与音效）*
 
 ## 实现简介
 
