@@ -5,12 +5,13 @@ edition = "2021"
 license-file = "LICENSE"
 authors = ["masakiyuizzz"]
 repository = "https://github.com/masakiyuizzz/ymp"
+documentation = "https://github.com/masakiyuizzz/ymp/blob/main/README.md"
 readme = "README.md"
 exclude = ["/.workbuddy", "/dist"]
-keywords = ["tui", "music", "audio", "terminal", "kitty"]
+keywords = ["tui", "music-player", "terminal", "netease", "lyrics"]
 categories = ["command-line-utilities", "multimedia::audio"]
 rust-version = "1.95"
-description = "终端音乐播放器：读标签与内嵌封面，用 Kitty 图形协议画真图 · TUI music player for the terminal"
+description = "macOS 终端音乐播放器「云幕 II」：本地曲库与可选网易云在线源、逐字歌词、Kitty 图文、10 段均衡器 · Cloud II TUI music player for the macOS terminal"
 
 [[bin]]
 name = "ymp"
