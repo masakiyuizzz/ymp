@@ -463,6 +463,16 @@ fn default_id_base() -> u32 {
     (pid + 1) << 16
 }
 
+/// Base of the per-process Kitty image-id namespace used by [`Graphics`].
+///
+/// Covers live in `base..base + 0x8000`; auxiliary layers use offsets above
+/// that span (background image `base + 0x8000 + 1`, picker preview
+/// `base + 0x9000`, mini cover `base + 0xA000`) so no two layers can collide.
+/// The algorithm is unchanged from [`Graphics::new`]'s historical default.
+pub fn session_id_base() -> u32 {
+    default_id_base()
+}
+
 const DEFAULT_ID_SPAN: u32 = 0x8000;
 
 /// Cover/graphics state for one UI session.

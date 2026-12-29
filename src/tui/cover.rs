@@ -121,6 +121,7 @@ impl CoverEngine {
     }
 
     /// Decoded image for the blocks / text fallback.
+    #[allow(dead_code)]
     pub fn decoded(&self) -> Option<Arc<DynamicImage>> {
         self.art.as_ref().map(|art| art.decoded.clone())
     }

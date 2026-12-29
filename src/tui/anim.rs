@@ -4,6 +4,8 @@
 //! `animations = off` (or `reduce_motion`) all offsets collapse to zero and
 //! the UI keeps only the functional updates (progress, spectrum).
 
+#![allow(dead_code)]
+
 use std::time::{Duration, Instant};
 
 pub const FOCUS_MS: u64 = 120;
@@ -52,6 +54,14 @@ impl Anim {
         Self {
             enabled,
             ..Self::default()
+        }
+    }
+
+    /// Update the master switch after a settings change (motion tier).
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+        if !enabled {
+            *self = Anim::new(false);
         }
     }
 

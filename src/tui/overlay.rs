@@ -1,97 +1,162 @@
-//! Overlay stack, classification and rectangles (design §6.8).
+//! Layer stack: full-window pages, centred modals and right sheets (design §2.2, §4.2).
 
-use ratatui::layout::Rect;
-
-use crate::daemon::{PlaylistDetail, PlaylistInfo, ShutdownReason};
+use crate::daemon::{OnlineTrackDto, PlaylistDetail, PlaylistInfo, ShutdownReason};
 
 use super::file_picker::{FilePicker, PickerInput};
+use super::online::{LoginState, OnlineErrorModal};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverlayKind {
+    /// Whole-window page (stage, settings, help, search, guide, file picker).
+    FullPage,
+    /// Centred opaque panel over a scrim.
     Modal,
-    Drawer,
-    Popover,
-    Palette,
+    /// Right-hand sheet; the transport stays visible.
+    Sheet,
 }
 
-/// Quick menu entries (the header `≡` button): every overlay/shortcut has a
-/// clickable entry regardless of terminal width.
+/// ≡ menu entries: every hotkey layer has a clickable row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuAction {
+    Stage,
     Search,
+    Queue,
+    Settings,
+    Help,
+    Palette,
     PlaylistOpen,
     PlaylistSave,
     OpenDir,
-    Palette,
-    Help,
-    TerminalGuide,
-    Settings,
-    ToggleQueue,
-    ToggleStage,
-    ToggleLyrics,
-    ToggleCover,
+    Downloads,
+    LyricsOptions,
+    SpectrumOptions,
+    Login,
+    SourceSwitch,
+    Guide,
+    Detach,
+    Quit,
 }
 
 impl MenuAction {
-    pub const ALL: [MenuAction; 12] = [
+    pub const ALL: [MenuAction; 17] = [
+        MenuAction::Stage,
         MenuAction::Search,
+        MenuAction::Queue,
+        MenuAction::Settings,
+        MenuAction::Help,
+        MenuAction::Palette,
         MenuAction::PlaylistOpen,
         MenuAction::PlaylistSave,
         MenuAction::OpenDir,
-        MenuAction::Palette,
-        MenuAction::Help,
-        MenuAction::TerminalGuide,
-        MenuAction::Settings,
-        MenuAction::ToggleQueue,
-        MenuAction::ToggleStage,
-        MenuAction::ToggleLyrics,
-        MenuAction::ToggleCover,
+        MenuAction::Downloads,
+        MenuAction::LyricsOptions,
+        MenuAction::SpectrumOptions,
+        MenuAction::Login,
+        MenuAction::SourceSwitch,
+        MenuAction::Guide,
+        MenuAction::Detach,
+        MenuAction::Quit,
     ];
 
     pub fn label(self, lang: crate::i18n::Lang) -> &'static str {
         use crate::tui::strings::tr;
         match self {
-            MenuAction::Search => tr(lang, "搜索过滤", "Search / filter"),
-            MenuAction::PlaylistOpen => tr(lang, "播放列表", "Playlists"),
-            MenuAction::PlaylistSave => tr(lang, "保存播放列表", "Save playlist"),
-            MenuAction::OpenDir => tr(lang, "选择曲库文件夹", "Library folders"),
-            MenuAction::Palette => tr(lang, "命令面板", "Command palette"),
-            MenuAction::Help => tr(lang, "按键帮助", "Key help"),
-            MenuAction::TerminalGuide => tr(lang, "终端安装引导", "Terminal guide"),
+            MenuAction::Stage => tr(lang, "舞台", "Stage"),
+            MenuAction::Search => tr(lang, "搜索", "Search"),
+            MenuAction::Queue => tr(lang, "队列", "Queue"),
             MenuAction::Settings => tr(lang, "设置", "Settings"),
-            MenuAction::ToggleQueue => tr(lang, "展开/收起队列", "Toggle queue panel"),
-            MenuAction::ToggleStage => tr(lang, "折叠/恢复舞台", "Collapse / restore stage"),
-            MenuAction::ToggleLyrics => tr(lang, "歌词列显隐", "Toggle lyrics column"),
-            MenuAction::ToggleCover => tr(lang, "封面显隐", "Toggle cover"),
+            MenuAction::Help => tr(lang, "键位帮助", "Key help"),
+            MenuAction::Palette => tr(lang, "命令面板", "Command palette"),
+            MenuAction::PlaylistOpen => tr(lang, "播放列表", "Playlists"),
+            MenuAction::PlaylistSave => tr(lang, "保存队列", "Save queue"),
+            MenuAction::OpenDir => tr(lang, "选择曲库文件夹", "Choose library folder"),
+            MenuAction::Downloads => tr(lang, "下载与缓存", "Downloads & cache"),
+            MenuAction::LyricsOptions => tr(lang, "歌词选项", "Lyric options"),
+            MenuAction::SpectrumOptions => tr(lang, "频谱选项", "Spectrum options"),
+            MenuAction::Login => tr(lang, "登录网易云", "Sign in to NetEase"),
+            MenuAction::SourceSwitch => tr(lang, "切换来源（本地 / 网易云）", "Switch source (Local / NetEase)"),
+            MenuAction::Guide => tr(lang, "终端安装引导", "Terminal guide"),
+            MenuAction::Detach => tr(lang, "脱离（后台继续播放）", "Detach (keep playing)"),
+            MenuAction::Quit => tr(lang, "停止并结束会话", "Stop and end the session"),
+        }
+    }
+
+    pub fn key_hint(self, _model: &super::model::Model) -> &'static str {
+        match self {
+            MenuAction::Stage => "Ctrl+F",
+            MenuAction::Search => "/",
+            MenuAction::Queue => "v",
+            MenuAction::Settings => "s",
+            MenuAction::Help => "?",
+            MenuAction::Palette => "Ctrl+K",
+            MenuAction::PlaylistOpen => "Ctrl+P",
+            MenuAction::PlaylistSave => "Ctrl+S",
+            MenuAction::OpenDir => "Ctrl+O",
+            MenuAction::Downloads => "d",
+            MenuAction::LyricsOptions => "l",
+            MenuAction::SpectrumOptions => "z",
+            MenuAction::Login => "",
+            MenuAction::SourceSwitch => "Tab",
+            MenuAction::Guide => "Ctrl+T",
+            MenuAction::Detach => "q",
+            MenuAction::Quit => "Ctrl+Q",
         }
     }
 }
 
-#[allow(dead_code)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DrawerKind {
-    Queue,
-    Lyrics,
-    Cover,
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConfirmAction {
+    ClearQueue,
+    DeletePlaylist(String),
+    CleanDownloads,
+    CleanCache,
+    /// Download every track of the open detail page after confirmation.
+    DownloadAll { title: String, tracks: Vec<OnlineTrackDto> },
 }
 
-/// Narrow-tier full-body drawers (design §2.3.4).
-#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConfirmState {
+    pub title: String,
+    pub body: Vec<String>,
+    pub action: ConfirmAction,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Overlay {
+    /// Stage: special full-window page (room with background).
+    Stage,
+    Settings,
+    Search {
+        scope: usize,
+        /// true = list focus (j/k/e/a/i act on results); false = typing.
+        list: bool,
+    },
     Help {
         scroll: usize,
     },
     Guide,
+    Queue,
+    Downloads {
+        sel: usize,
+        scroll: usize,
+    },
+    LyricsOptions {
+        sel: usize,
+    },
+    SpectrumOptions {
+        sel: usize,
+    },
     PlaylistOpen {
         playlists: Vec<PlaylistInfo>,
         sel: usize,
         detail: Option<PlaylistDetail>,
-        confirm_delete: bool,
-        /// Scroll offset of the right-hand detail pane.
         detail_scroll: usize,
-        /// Scroll offset of the left-hand playlist list.
-        list_scroll: usize,
+    },
+    Palette {
+        query: String,
+        sel: usize,
+        category: usize,
+        scroll: usize,
     },
     PlaylistSave {
         name: String,
@@ -99,22 +164,22 @@ pub enum Overlay {
         error: Option<String>,
         exists: bool,
     },
+    #[allow(dead_code)]
     OpenDir {
         input: String,
         error: Option<String>,
-        /// Directory / history suggestions for the current input.
         candidates: Vec<String>,
         sel: usize,
-        /// Scroll offset of the candidate list.
         scroll: usize,
     },
-    Palette {
-        query: String,
-        sel: usize,
-        category: usize,
-        /// Scroll offset of the filtered item list.
-        scroll: usize,
-    },
+    /// Login modal (QR / email / SMS / cookie); field state lives in LoginState.
+    Login(LoginState),
+    /// Online detail full page (playlist / album / artist); data lives in
+    /// Model::online.detail.
+    OnlineDetail,
+    /// Centred playback error modal for online notices (design §3.6).
+    OnlineError(OnlineErrorModal),
+    Confirm(ConfirmState),
     Error {
         title: String,
         message: String,
@@ -123,54 +188,73 @@ pub enum Overlay {
         reason: Option<ShutdownReason>,
         message: String,
     },
-    Drawer {
-        what: DrawerKind,
-    },
-    /// Header quick menu popover.
     Menu {
         sel: usize,
         scroll: usize,
     },
-    /// yazi-style file / folder tree picker.
     FilePicker(FilePicker),
 }
 
 impl Overlay {
     pub fn kind(&self) -> OverlayKind {
         match self {
-            Overlay::PlaylistOpen { .. } | Overlay::Menu { .. } => OverlayKind::Popover,
-            Overlay::Palette { .. } => OverlayKind::Palette,
-            Overlay::Drawer { .. } => OverlayKind::Drawer,
+            Overlay::Stage
+            | Overlay::Settings
+            | Overlay::Search { .. }
+            | Overlay::OnlineDetail
+            | Overlay::Help { .. }
+            | Overlay::Guide
+            | Overlay::FilePicker(_) => OverlayKind::FullPage,
+            Overlay::Queue
+            | Overlay::Downloads { .. }
+            | Overlay::LyricsOptions { .. }
+            | Overlay::SpectrumOptions { .. }
+            | Overlay::PlaylistOpen { .. }
+            | Overlay::Menu { .. } => OverlayKind::Sheet,
             _ => OverlayKind::Modal,
         }
     }
 
-    /// Modals and drawers take a scrim over the body (design §6.7 L5).
-    pub fn wants_scrim(&self) -> bool {
-        matches!(
-            self.kind(),
-            OverlayKind::Modal | OverlayKind::Drawer | OverlayKind::Palette
-        )
+    /// Stable identity used for toggling (pressing the same hotkey closes).
+    pub fn toggle_key(&self) -> Option<&'static str> {
+        match self {
+            Overlay::Stage => Some("stage"),
+            Overlay::Settings => Some("settings"),
+            Overlay::Search { .. } => Some("search"),
+            Overlay::Help { .. } => Some("help"),
+            Overlay::Guide => Some("guide"),
+            Overlay::Queue => Some("queue"),
+            Overlay::Downloads { .. } => Some("downloads"),
+            Overlay::LyricsOptions { .. } => Some("lyrics_options"),
+            Overlay::SpectrumOptions { .. } => Some("spectrum_options"),
+            Overlay::PlaylistOpen { .. } => Some("playlists"),
+            Overlay::Menu { .. } => Some("menu"),
+            Overlay::Palette { .. } => Some("palette"),
+            Overlay::PlaylistSave { .. } => Some("playlist_save"),
+            Overlay::OpenDir { .. } => Some("open_dir"),
+            Overlay::Login(_) => Some("login"),
+            Overlay::FilePicker(_) => Some("file_picker"),
+            Overlay::OnlineDetail
+            | Overlay::OnlineError(_)
+            | Overlay::Error { .. }
+            | Overlay::Confirm(_)
+            | Overlay::SessionEnded { .. } => None,
+        }
     }
 
-    /// Text input state: every character key belongs to the overlay
-    /// (design §6.8 rule 3).
+    /// Text input state: every character key belongs to the layer.
     pub fn takes_text(&self) -> bool {
         match self {
             Overlay::PlaylistSave { .. } | Overlay::OpenDir { .. } | Overlay::Palette { .. } => true,
+            Overlay::Login(login) => login.tab != 0,
             Overlay::FilePicker(state) => state.input != PickerInput::None,
             _ => false,
         }
     }
 
-    /// Error and session-end modals outrank every other modal.
-    pub fn is_priority(&self) -> bool {
-        matches!(self, Overlay::Error { .. } | Overlay::SessionEnded { .. })
-    }
 }
 
-/// At most one modal plus one toast; a new modal replaces the old one and an
-/// error modal clears everything below it (design §6.8 rules 1 and 7).
+/// Ordered layer stack, bottom first. The home room is never in the stack.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct OverlayStack {
     items: Vec<Overlay>,
@@ -185,7 +269,6 @@ impl OverlayStack {
         self.items.is_empty()
     }
 
-    #[allow(dead_code)]
     pub fn len(&self) -> usize {
         self.items.len()
     }
@@ -202,39 +285,33 @@ impl OverlayStack {
         &self.items
     }
 
-    #[allow(dead_code)]
     pub fn has_modal(&self) -> bool {
-        self.items
-            .iter()
-            .any(|item| item.kind() == OverlayKind::Modal)
+        self.items.iter().any(|item| item.kind() == OverlayKind::Modal)
+    }
+
+    pub fn has_full_page(&self) -> bool {
+        self.items.iter().any(|item| item.kind() == OverlayKind::FullPage)
     }
 
     pub fn has_text_input(&self) -> bool {
-        self.items.iter().any(Overlay::takes_text)
+        self.top().map(Overlay::takes_text).unwrap_or(false)
     }
 
-    #[allow(dead_code)]
-    pub fn contains_drawer(&self) -> bool {
-        self.items
-            .iter()
-            .any(|item| matches!(item, Overlay::Drawer { .. }))
-    }
-
-    /// Push with the documented replacement rules.
+    /// Plain append (confirm dialogs stack on top of whatever opened them).
     pub fn push(&mut self, overlay: Overlay) {
-        if overlay.is_priority() {
-            self.items.clear();
-            self.items.push(overlay);
-            return;
-        }
-        if overlay.kind() == OverlayKind::Modal {
-            self.items.retain(|item| item.kind() != OverlayKind::Modal);
-            // A modal also hides popovers: only one focus trap at a time.
-            self.items
-                .retain(|item| item.kind() != OverlayKind::Popover);
-        }
-        if overlay.kind() == OverlayKind::Palette {
-            self.items.retain(|item| item.kind() != OverlayKind::Palette);
+        self.items.push(overlay);
+    }
+
+    /// Push a layer, replacing a top layer of the same shape (full page / sheet)
+    /// so switching pages keeps the layer height (design §4.2).
+    pub fn push_layer(&mut self, overlay: Overlay) {
+        let kind = overlay.kind();
+        if matches!(kind, OverlayKind::FullPage | OverlayKind::Sheet) {
+            if let Some(top) = self.items.last() {
+                if top.kind() == kind {
+                    self.items.pop();
+                }
+            }
         }
         self.items.push(overlay);
     }
@@ -248,114 +325,10 @@ impl OverlayStack {
         self.items.clear();
     }
 
-    #[allow(dead_code)]
-    pub fn top_kind(&self) -> Option<OverlayKind> {
-        self.top().map(Overlay::kind)
+    pub fn first_full_page(&self) -> Option<&Overlay> {
+        self.items
+            .iter()
+            .find(|item| item.kind() == OverlayKind::FullPage)
     }
 }
 
-/// Centre `want` inside `area`, never leaving it.
-pub fn centered(area: Rect, want_w: u16, want_h: u16) -> Rect {
-    if area.width == 0 || area.height == 0 {
-        return Rect::default();
-    }
-    let width = want_w.min(area.width);
-    let height = want_h.min(area.height);
-    Rect::new(
-        area.x + (area.width - width) / 2,
-        area.y + (area.height - height) / 2,
-        width,
-        height,
-    )
-}
-
-/// Large modal rectangle: the whole body minus one column on each side, so
-/// help, the palette and path input fill the available area while the header
-/// and footer stay readable.
-pub fn modal_rect(area: Rect) -> Rect {
-    if area.width == 0 || area.height == 0 {
-        return Rect::default();
-    }
-    let margin = if area.width > 2 { 1 } else { 0 };
-    let width = area.width.saturating_sub(margin * 2).max(1);
-    Rect::new(area.x + (area.width - width) / 2, area.y, width, area.height)
-}
-
-/// Command palette rectangle: as large as the body area allows.
-pub fn palette_rect(area: Rect) -> Rect {
-    modal_rect(area)
-}
-
-/// Save-playlist modal: nearly full-body (inset one column per side, capped at
-/// 128x30) so it is never cramped on large terminals and still fits the whole
-/// body on short ones.
-pub fn save_modal_rect(area: Rect) -> Rect {
-    if area.width == 0 || area.height == 0 {
-        return Rect::default();
-    }
-    let margin = if area.width > 2 { 1 } else { 0 };
-    let width = area.width.saturating_sub(margin * 2).min(128).max(1);
-    let height = area.height.min(30).max(1);
-    centered(area, width, height)
-}
-
-/// Playlist popover: anchored to the top-right of the body and expanded to a
-/// comfortable reading size.
-pub fn playlist_rect(area: Rect) -> Rect {
-    if area.width == 0 || area.height == 0 {
-        return Rect::default();
-    }
-    popover_rect(
-        area,
-        area.width.saturating_sub(2).min(110).max(1),
-        area.height.min(24).max(1),
-    )
-}
-
-/// Popover anchored below the header, right aligned (design §4.13).
-pub fn popover_rect(area: Rect, want_w: u16, want_h: u16) -> Rect {
-    if area.width == 0 || area.height == 0 {
-        return Rect::default();
-    }
-    let width = want_w.min(area.width);
-    let height = want_h.min(area.height);
-    let x = area.x + area.width.saturating_sub(width);
-    Rect::new(x, area.y, width, height)
-}
-
-/// Drawer covers the whole body (design §2.3.4).
-pub fn drawer_rect(area: Rect) -> Rect {
-    area
-}
-
-/// Quick-menu popover: anchored to the top-right of the body, tall enough for
-/// all entries when there is room, otherwise scrollable.
-pub fn menu_rect(area: Rect) -> Rect {
-    if area.width == 0 || area.height == 0 {
-        return Rect::default();
-    }
-    let width = area.width.saturating_sub(2).min(38).max(1);
-    let height = area.height.min(15).max(1);
-    popover_rect(area, width, height)
-}
-
-/// Do two rectangles intersect (used for the plan-B cover intersection test)?
-pub fn intersects(a: Rect, b: Rect) -> bool {
-    if a.width == 0 || a.height == 0 || b.width == 0 || b.height == 0 {
-        return false;
-    }
-    a.x < b.x + b.width
-        && b.x < a.x + a.width
-        && a.y < b.y + b.height
-        && b.y < a.y + a.height
-}
-
-/// Cover rectangle grown by the one-cell margin of design §6.3 H2.
-pub fn with_margin(rect: Rect) -> Rect {
-    Rect::new(
-        rect.x.saturating_sub(1),
-        rect.y.saturating_sub(1),
-        rect.width.saturating_add(2),
-        rect.height.saturating_add(2),
-    )
-}

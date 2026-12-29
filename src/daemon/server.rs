@@ -30,6 +30,9 @@ pub struct ServerOptions {
     pub restore: bool,
     /// Browsing library roots for a new session (persisted in snapshots).
     pub library_roots: Vec<PathBuf>,
+    /// Test-only offline fake online worker factory (never set in production).
+    #[cfg(test)]
+    pub(crate) online_fake: Option<super::online::FakeOnlineFactory>,
 }
 
 impl ServerOptions {
@@ -42,6 +45,8 @@ impl ServerOptions {
             backend: Arc::new(super::backend::PlaceholderBackend),
             restore: true,
             library_roots: Vec::new(),
+            #[cfg(test)]
+            online_fake: None,
         }
     }
 
@@ -58,6 +63,13 @@ impl ServerOptions {
 
     pub fn with_library_roots(mut self, roots: Vec<PathBuf>) -> Self {
         self.library_roots = roots;
+        self
+    }
+
+    /// Test hook: inject an offline fake online worker factory.
+    #[cfg(test)]
+    pub(crate) fn with_fake_online(mut self, factory: super::online::FakeOnlineFactory) -> Self {
+        self.online_fake = Some(factory);
         self
     }
 }
@@ -709,7 +721,7 @@ pub(crate) fn read_line_limited<R: BufRead>(
 
 pub(crate) fn encode_line(message: &ServerMessage) -> String {
     let mut line = serde_json::to_string(message).unwrap_or_else(|_| {
-        "{\"type\":\"event\",\"v\":1,\"event\":\"notice\",\"kind\":\"error\",\"message\":\"encoding failure\"}"
+        "{\"type\":\"event\",\"v\":2,\"event\":\"notice\",\"kind\":\"error\",\"message\":\"encoding failure\"}"
             .to_string()
     });
     line.push('\n');

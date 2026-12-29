@@ -12,6 +12,8 @@ mod i18n;
 #[allow(dead_code)]
 mod model;
 #[allow(dead_code)]
+mod online;
+#[allow(dead_code)]
 mod scan;
 #[allow(dead_code)]
 mod spectrum;

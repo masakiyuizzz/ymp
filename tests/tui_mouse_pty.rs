@@ -289,15 +289,30 @@ fn pty_receives_sgr_mouse_and_drives_the_tui() {
         pty.tail()
     );
 
-    // Wait until the daemon scan produced the two tracks in the list.
+    // Wait until the UI painted a full frame (the footer hint carries the
+    // ASCII key label Ctrl+F in every scene), then let the daemon finish its
+    // first scan of the two WAV files.
     assert!(
-        pty.wait_for(b"beta", Duration::from_secs(15)),
-        "library never reached the UI: {}",
+        pty.wait_for(b"Ctrl+F", Duration::from_secs(15)),
+        "the UI never rendered a frame: {}",
         pty.tail()
     );
-    pty.read_available(Duration::from_millis(300));
+    pty.read_available(Duration::from_millis(1200));
 
-    // Wheel down over the list (SGR button 65).
+    // 80x24 (S): the first cover card sits at x=2..12, y=13..18. A double
+    // click opens the album into its track list (alpha / beta).
+    pty.send(b"\x1b[<0;6;14M\x1b[<0;6;14m");
+    pty.read_available(Duration::from_millis(120));
+    pty.send(b"\x1b[<0;6;14M\x1b[<0;6;14m");
+    assert!(
+        pty.wait_for(b"beta", Duration::from_secs(8)),
+        "double click did not open the album: {}",
+        pty.tail()
+    );
+    pty.read_available(Duration::from_millis(200));
+
+    // Wheel over the drilled track list (SGR button 65): selection moves and
+    // the frame redraws.
     let before = pty.output.len();
     pty.send(b"\x1b[<65;20;8M");
     pty.read_available(Duration::from_millis(700));
@@ -307,23 +322,21 @@ fn pty_receives_sgr_mouse_and_drives_the_tui() {
         pty.tail()
     );
 
-    // Single click on the second list row (y=4 at 80x24: row 0 is the column
-    // header, rows start at y=3).
+    // Single click selects the second track row (y=14), double click plays it:
+    // the transport chip switches to the local WAV format.
     let before = pty.output.len();
-    pty.send(b"\x1b[<0;20;4M\x1b[<0;20;4m");
-    pty.read_available(Duration::from_millis(500));
+    pty.send(b"\x1b[<0;10;14M\x1b[<0;10;14m");
+    pty.read_available(Duration::from_millis(200));
     assert!(
         pty.output.len() > before,
         "click did not trigger a redraw: {}",
         pty.tail()
     );
-
-    // Double click the same row -> plays the visible list from that row.
-    pty.send(b"\x1b[<0;20;4M\x1b[<0;20;4m");
+    pty.send(b"\x1b[<0;10;14M\x1b[<0;10;14m");
     pty.read_available(Duration::from_millis(120));
-    pty.send(b"\x1b[<0;20;4M\x1b[<0;20;4m");
+    pty.send(b"\x1b[<0;10;14M\x1b[<0;10;14m");
     assert!(
-        pty.wait_for(b"ON AIR", Duration::from_secs(7)),
+        pty.wait_for(b"WAV", Duration::from_secs(8)),
         "double click did not start playback: {}",
         pty.tail()
     );
@@ -354,6 +367,71 @@ fn pty_receives_sgr_mouse_and_drives_the_tui() {
 }
 
 #[test]
+fn pty_online_source_and_login_modal_keep_the_ui_responsive() {
+    let home = PathBuf::from(format!("/tmp/ymp_online_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&home);
+    let music = home.join("music");
+    fs::create_dir_all(&music).expect("create music dir");
+    write_wav(&music.join("alpha.wav"));
+    let session = format!("po{}", std::process::id());
+
+    let mut pty = Pty::spawn(&home, &music, &session);
+    assert!(
+        pty.wait_for(b"\x1b[?2004h", Duration::from_secs(4)),
+        "bracketed paste mode not enabled: {}",
+        pty.tail()
+    );
+    assert!(
+        pty.wait_for(b"Ctrl+F", Duration::from_secs(15)),
+        "the UI never rendered a frame: {}",
+        pty.tail()
+    );
+    pty.read_available(Duration::from_millis(400));
+
+    // Tab switches to the online source. Wide CJK glyphs are emitted with
+    // cursor-forward escapes between cells, so the test waits for the ASCII
+    // online card captions (RADIO / MINE) instead of Chinese text.
+    pty.send(b"\t");
+    assert!(
+        pty.wait_for(b"Tab", Duration::from_secs(8)),
+        "online home did not render after Tab: {}",
+        pty.tail()
+    );
+    // Settings › Online › Account opens the centred login modal; opening it
+    // alone queues no network request and the UI stays responsive.
+    pty.send(b"s");
+    pty.read_available(Duration::from_millis(300));
+    pty.send(b"4");
+    pty.read_available(Duration::from_millis(300));
+    pty.send(b"\r");
+    assert!(
+        pty.wait_for(b"Cookie", Duration::from_secs(8)),
+        "login modal did not open from Settings › Online: {}",
+        pty.tail()
+    );
+    assert!(
+        pty.wait_for(b"Esc", Duration::from_secs(2)),
+        "login modal chips missing: {}",
+        pty.tail()
+    );
+
+    // Esc closes the modal back to Settings; the frame is repainted.
+    let before = pty.output.len();
+    pty.send(b"\x1b");
+    pty.read_available(Duration::from_millis(500));
+    assert!(
+        pty.output.len() > before,
+        "Esc on the login modal did not repaint: {}",
+        pty.tail()
+    );
+
+    // Ctrl+Q still ends the session cleanly.
+    pty.send(&[0x11]);
+    let code = pty.wait_exit(Duration::from_secs(6));
+    assert_eq!(code, Some(0), "clean exit expected: {}", pty.tail());
+}
+
+#[test]
 fn pty_enables_bracketed_paste_and_disables_it_on_exit() {
     let home = PathBuf::from(format!("/tmp/ymp_paste_{}", std::process::id()));
     let _ = fs::remove_dir_all(&home);
@@ -368,10 +446,10 @@ fn pty_enables_bracketed_paste_and_disables_it_on_exit() {
         "bracketed paste mode not enabled: {}",
         pty.tail()
     );
-    // Wait until the daemon scan produced the track so Ctrl+Q reaches the UI loop.
+    // Wait until the daemon scan produced the frame so Ctrl+Q reaches the UI loop.
     assert!(
-        pty.wait_for(b"alpha", Duration::from_secs(15)),
-        "library never reached the UI: {}",
+        pty.wait_for(b"Ctrl+F", Duration::from_secs(15)),
+        "the UI never rendered a frame: {}",
         pty.tail()
     );
 

@@ -8,15 +8,15 @@
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 use ratatui::text::Span;
-use ratatui::Frame;
+use ratatui::buffer::Buffer;
 
 use crate::i18n::Lang;
 use crate::theme::{ColorDepth, TokenId};
 
 use super::super::file_picker::{
-    display_path, format_modified, geometry, hint_buttons, human_size, selection_window,
-    sidebar_item_rects, EntryKind, FileEntry, FilePicker, LineEdit, PickerButton, PickerGeometry,
-    PickerInput, PickerMode, PreviewInfo, PreviewPixels,
+    display_path, format_modified, geometry, hint_buttons, human_size, mini_geometry,
+    preview_image_rect, selection_window, sidebar_item_rects, EntryKind, FileEntry, FilePicker,
+    LineEdit, PickerButton, PickerGeometry, PickerInput, PickerMode, PreviewInfo, PreviewPixels,
 };
 use super::super::model::Model;
 use super::super::strings::tr;
@@ -25,26 +25,66 @@ use super::super::text;
 use super::overlays::panel;
 use super::{bold, fill, put, Row};
 
-pub fn draw(frame: &mut Frame, model: &Model, rect: Rect, state: &FilePicker) {
+pub fn draw(buf: &mut Buffer, model: &Model, rect: Rect, state: &FilePicker) {
     let lang = model.lang;
     let title = match state.mode {
         PickerMode::Image => tr(lang, "选择背景图片", "Choose background image"),
         PickerMode::Folder => tr(lang, "选择曲库文件夹", "Choose library folder"),
     };
-    let _ = panel(frame, model, rect, title);
-    let geom = geometry(rect, state, lang);
+    draw_titled(buf, model, rect, state, title);
+}
+
+/// Like [`draw`] with an explicit panel title (used by the small in-settings
+/// upload picker, which never takes the full Ctrl+O page size).
+pub fn draw_titled(buf: &mut Buffer, model: &Model, rect: Rect, state: &FilePicker, title: &str) {
+    let geom = geometry(rect, state, model.lang);
+    draw_with_geom(buf, model, rect, state, title, geom, false, false);
+}
+
+/// Mini upload picker variant of [`draw_titled`]: lays out with
+/// `file_picker::mini_geometry` (no sidebar; right preview column on wide
+/// panels) and, when `kitty_preview` is true, leaves the Kitty preview image
+/// rectangle free of characters so the z=0 image layers cleanly on top.
+/// When `kitty_preview` is false the half-block preview is painted inside
+/// that same rectangle (clipped), which is the non-Kitty fallback.
+#[allow(dead_code)]
+pub fn draw_titled_with_preview(
+    buf: &mut Buffer,
+    model: &Model,
+    rect: Rect,
+    state: &FilePicker,
+    title: &str,
+    kitty_preview: bool,
+) {
+    let geom = mini_geometry(rect, state, model.lang);
+    draw_with_geom(buf, model, rect, state, title, geom, true, kitty_preview);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_with_geom(
+    buf: &mut Buffer,
+    model: &Model,
+    rect: Rect,
+    state: &FilePicker,
+    title: &str,
+    geom: PickerGeometry,
+    mini: bool,
+    kitty_preview: bool,
+) {
+    let lang = model.lang;
+    let _ = panel(buf, model, rect, title);
     if geom.content.width == 0 || geom.content.height == 0 {
         return;
     }
-    draw_top(frame, model, &geom, state, lang);
+    draw_top(buf, model, &geom, state, lang);
     if let Some(row) = geom.filter_row {
-        draw_filter_row(frame, model, row, state, lang);
+        draw_filter_row(buf, model, row, state, lang);
     }
     if let Some(row) = geom.error_row {
         if let Some(error) = &state.error {
             let width = row.width as usize;
             put(
-                frame,
+                buf,
                 row,
                 Row::new()
                     .text(&text::truncate(error, width), model.palette.fg(TokenId::StateDanger), width)
@@ -52,11 +92,15 @@ pub fn draw(frame: &mut Frame, model: &Model, rect: Rect, state: &FilePicker) {
             );
         }
     }
-    draw_body(frame, model, &geom, state, lang);
-    draw_hints(frame, model, &geom, state, lang);
+    if mini {
+        draw_mini_body(buf, model, &geom, state, lang, kitty_preview);
+    } else {
+        draw_body(buf, model, &geom, state, lang);
+    }
+    draw_hints(buf, model, &geom, state, lang);
 }
 
-fn draw_top(frame: &mut Frame, model: &Model, geom: &PickerGeometry, state: &FilePicker, lang: Lang) {
+fn draw_top(buf: &mut Buffer, model: &Model, geom: &PickerGeometry, state: &FilePicker, lang: Lang) {
     let pal = &model.palette;
     let row_rect = geom.top;
     let width = row_rect.width as usize;
@@ -72,7 +116,7 @@ fn draw_top(frame: &mut Frame, model: &Model, geom: &PickerGeometry, state: &Fil
             .spaces(1)
             .text(&view, bold(pal.fg(TokenId::TextPrimary)), field_w)
             .finish(width);
-        put(frame, row_rect, row);
+        put(buf, row_rect, row);
         return;
     }
     let arrow = model.glyphs.arrow_right();
@@ -95,11 +139,11 @@ fn draw_top(frame: &mut Frame, model: &Model, geom: &PickerGeometry, state: &Fil
         }
         row = row.text(label, bold(pal.fg(TokenId::HintKey)), btn.width as usize);
     }
-    put(frame, row_rect, row.finish(width));
+    put(buf, row_rect, row.finish(width));
 }
 
 fn draw_filter_row(
-    frame: &mut Frame,
+    buf: &mut Buffer,
     model: &Model,
     row_rect: Rect,
     state: &FilePicker,
@@ -139,22 +183,22 @@ fn draw_filter_row(
             .text(&count_text, pal.fg(TokenId::TextMuted), count_w)
             .finish(width)
     };
-    put(frame, row_rect, row);
+    put(buf, row_rect, row);
 }
 
-fn draw_body(frame: &mut Frame, model: &Model, geom: &PickerGeometry, state: &FilePicker, lang: Lang) {
+fn draw_body(buf: &mut Buffer, model: &Model, geom: &PickerGeometry, state: &FilePicker, lang: Lang) {
     let pal = &model.palette;
     let body = geom.body;
     if body.width == 0 || body.height == 0 {
         return;
     }
     if let Some(sidebar) = geom.sidebar {
-        draw_sidebar(frame, model, geom, state, lang);
+        draw_sidebar(buf, model, geom, state, lang);
         let x = sidebar.x + sidebar.width;
         let glyph = model.glyphs.vline();
         for y in body.y..body.y + body.height {
             put(
-                frame,
+                buf,
                 Rect::new(x, y, 1, 1),
                 Row::new()
                     .text(glyph, pal.fg(TokenId::BorderSubtle), 1)
@@ -167,7 +211,7 @@ fn draw_body(frame: &mut Frame, model: &Model, geom: &PickerGeometry, state: &Fi
         let glyph = model.glyphs.vline();
         for y in body.y..body.y + body.height {
             put(
-                frame,
+                buf,
                 Rect::new(x, y, 1, 1),
                 Row::new()
                     .text(glyph, pal.fg(TokenId::BorderSubtle), 1)
@@ -175,12 +219,194 @@ fn draw_body(frame: &mut Frame, model: &Model, geom: &PickerGeometry, state: &Fi
             );
         }
     }
-    draw_list(frame, model, geom, state);
-    draw_preview(frame, model, geom, state, lang);
+    draw_list(buf, model, geom, state);
+    draw_preview(buf, model, geom, state, lang);
+}
+
+/// Compact body for the mini upload picker: no sidebar, optional preview
+/// column separated by a vertical rule, list on the left, preview on the right.
+fn draw_mini_body(
+    buf: &mut Buffer,
+    model: &Model,
+    geom: &PickerGeometry,
+    state: &FilePicker,
+    lang: Lang,
+    kitty_preview: bool,
+) {
+    let pal = &model.palette;
+    let body = geom.body;
+    if body.width == 0 || body.height == 0 {
+        return;
+    }
+    if let Some(preview) = geom.preview {
+        let x = preview.x.saturating_sub(1);
+        let glyph = model.glyphs.vline();
+        for y in body.y..body.y + body.height {
+            put(
+                buf,
+                Rect::new(x, y, 1, 1),
+                Row::new()
+                    .text(glyph, pal.fg(TokenId::BorderSubtle), 1)
+                    .finish(1),
+            );
+        }
+    }
+    draw_list(buf, model, geom, state);
+    draw_mini_preview(buf, model, geom, state, lang, kitty_preview);
+}
+
+/// Mini preview column: title, selected name, compact meta/kind line, then
+/// either a blank Kitty image area (kitty_preview = true, left untouched so
+/// the z=0 image shows through) or the clipped half-block preview.
+fn draw_mini_preview(
+    buf: &mut Buffer,
+    model: &Model,
+    geom: &PickerGeometry,
+    state: &FilePicker,
+    lang: Lang,
+    kitty_preview: bool,
+) {
+    let Some(preview) = geom.preview else {
+        return;
+    };
+    if preview.width == 0 || preview.height == 0 {
+        return;
+    }
+    let pal = &model.palette;
+    let width = preview.width as usize;
+    put(
+        buf,
+        Rect::new(preview.x, preview.y, preview.width, 1),
+        Row::new()
+            .text(model.glyphs.focus_bar(), pal.fg(TokenId::AccentSecondary), 1)
+            .spaces(1)
+            .text(
+                tr(lang, "预览", "Preview"),
+                bold(pal.fg(TokenId::AccentSecondary)),
+                width.saturating_sub(2),
+            )
+            .finish(width),
+    );
+    let image_rect = preview_image_rect(geom);
+    let text_rows = image_rect
+        .map(|rect| rect.y.saturating_sub(preview.y))
+        .unwrap_or(preview.height);
+    if text_rows < 2 {
+        return;
+    }
+    let text_rect = Rect::new(preview.x, preview.y, preview.width, text_rows);
+    let mut y = preview.y + 1;
+    let Some(info) = &state.preview else {
+        preview_line(
+            buf,
+            text_rect,
+            &mut y,
+            tr(lang, "没有选中项", "nothing selected"),
+            pal.fg(TokenId::TextMuted),
+        );
+        return;
+    };
+    let title_text = if info.kind == EntryKind::Parent {
+        display_path(&info.path, state.home.as_deref())
+    } else {
+        info.name.clone()
+    };
+    preview_line(
+        buf,
+        text_rect,
+        &mut y,
+        &title_text,
+        bold(pal.fg(TokenId::TextPrimary)),
+    );
+    match info.kind {
+        EntryKind::Image => {
+            let meta = match info.image_dims {
+                Some((w, h)) => format!("{w}×{h} · {}", human_size(info.size)),
+                None => format!("{} · {}", image_format_label(info), human_size(info.size)),
+            };
+            preview_line(
+                buf,
+                text_rect,
+                &mut y,
+                &meta,
+                pal.fg(TokenId::TextSecondary),
+            );
+            if let Some(area) = image_rect {
+                if kitty_preview {
+                    // Kitty z=0 image is layered over these cells: keep them
+                    // free of characters so no half-block glyphs peek out.
+                    return;
+                }
+                let ascii = model.glyphs.tier == IconTier::Ascii;
+                let can_draw = !ascii
+                    && pal.paints()
+                    && matches!(pal.depth(), ColorDepth::Truecolor);
+                if let Some(pixels) = &info.pixels {
+                    if can_draw && pixels.width > 0 && pixels.height >= 2 {
+                        draw_mini_pixels(buf, area, pixels);
+                    }
+                }
+            }
+        }
+        EntryKind::Dir | EntryKind::Parent => {
+            preview_line(
+                buf,
+                text_rect,
+                &mut y,
+                tr(lang, "目录", "Folder"),
+                pal.fg(TokenId::AccentSecondary),
+            );
+        }
+        EntryKind::Audio => {
+            preview_line(
+                buf,
+                text_rect,
+                &mut y,
+                tr(lang, "音频", "Audio"),
+                pal.fg(TokenId::AccentSecondary),
+            );
+        }
+        EntryKind::File => {
+            preview_line(
+                buf,
+                text_rect,
+                &mut y,
+                tr(lang, "文件", "File"),
+                pal.fg(TokenId::AccentSecondary),
+            );
+        }
+    }
+}
+
+/// Half-block preview clipped to `area` (columns and rows are cut to fit the
+/// mini preview image box; horizontally centred).
+fn draw_mini_pixels(buf: &mut Buffer, area: Rect, pixels: &PreviewPixels) {
+    if area.width == 0 || area.height == 0 || pixels.width == 0 || pixels.height < 2 {
+        return;
+    }
+    let cols = pixels.width.min(area.width as u32);
+    let rows = (pixels.height / 2).min(area.height as u32);
+    let x_off = (area.width as u32 - cols) / 2;
+    for row in 0..rows {
+        let mut line = Row::new();
+        for col in 0..cols {
+            let top = pixel_at(pixels, col, row * 2);
+            let bottom = pixel_at(pixels, col, row * 2 + 1);
+            let style = Style::default()
+                .fg(Color::Rgb(top[0], top[1], top[2]))
+                .bg(Color::Rgb(bottom[0], bottom[1], bottom[2]));
+            line = line.span(Span::styled("\u{2580}", style));
+        }
+        put(
+            buf,
+            Rect::new(area.x + x_off as u16, area.y + row as u16, cols as u16, 1),
+            line.finish(cols as usize),
+        );
+    }
 }
 
 fn draw_sidebar(
-    frame: &mut Frame,
+    buf: &mut Buffer,
     model: &Model,
     geom: &PickerGeometry,
     state: &FilePicker,
@@ -196,7 +422,7 @@ fn draw_sidebar(
     }
     let title = tr(lang, "位置", "Places");
     put(
-        frame,
+        buf,
         Rect::new(sidebar.x, sidebar.y, sidebar.width, 1),
         Row::new()
             .text(model.glyphs.focus_bar(), pal.fg(TokenId::AccentSecondary), 1)
@@ -210,7 +436,7 @@ fn draw_sidebar(
         };
         let current = same_path(&item.path, &state.cwd);
         if current {
-            fill(frame, row_rect, pal.bg(TokenId::BgSelection));
+            fill(buf, row_rect, pal.bg(TokenId::BgSelection));
         }
         let marker = if current {
             model.glyphs.focus_bar()
@@ -223,7 +449,7 @@ fn draw_sidebar(
             pal.fg(TokenId::TextSecondary)
         };
         put(
-            frame,
+            buf,
             row_rect,
             Row::new()
                 .text(marker, pal.fg(TokenId::StateFocus), 1)
@@ -274,7 +500,7 @@ fn entry_icon(model: &Model, entry: &FileEntry) -> &'static str {
     }
 }
 
-fn draw_list(frame: &mut Frame, model: &Model, geom: &PickerGeometry, state: &FilePicker) {
+fn draw_list(buf: &mut Buffer, model: &Model, geom: &PickerGeometry, state: &FilePicker) {
     let pal = &model.palette;
     let list = geom.list;
     if list.width == 0 || list.height == 0 {
@@ -288,7 +514,7 @@ fn draw_list(frame: &mut Frame, model: &Model, geom: &PickerGeometry, state: &Fi
     let content_w = width.saturating_sub(if show_bar { 1 } else { 0 });
     if total == 0 {
         put(
-            frame,
+            buf,
             Rect::new(list.x, list.y, list.width, 1),
             Row::new()
                 .text(
@@ -312,7 +538,7 @@ fn draw_list(frame: &mut Frame, model: &Model, geom: &PickerGeometry, state: &Fi
         let row_rect = Rect::new(list.x, y, list.width, 1);
         let selected = index == state.sel;
         if selected {
-            fill(frame, row_rect, pal.bg(TokenId::BgSelection));
+            fill(buf, row_rect, pal.bg(TokenId::BgSelection));
         }
         let marker = if selected {
             model.glyphs.focus_bar()
@@ -388,7 +614,7 @@ fn draw_list(frame: &mut Frame, model: &Model, geom: &PickerGeometry, state: &Fi
                     size_w,
                 );
         }
-        put(frame, row_rect, row.finish(width));
+        put(buf, row_rect, row.finish(width));
     }
     if show_bar && total > 0 {
         let (track, thumb) = match model.glyphs.tier {
@@ -412,7 +638,7 @@ fn draw_list(frame: &mut Frame, model: &Model, geom: &PickerGeometry, state: &Fi
                 (track, pal.fg(TokenId::BorderSubtle))
             };
             put(
-                frame,
+                buf,
                 Rect::new(x, list.y + row as u16, 1, 1),
                 Row::new().text(glyph, style, 1).finish(1),
             );
@@ -421,7 +647,7 @@ fn draw_list(frame: &mut Frame, model: &Model, geom: &PickerGeometry, state: &Fi
 }
 
 fn draw_preview(
-    frame: &mut Frame,
+    buf: &mut Buffer,
     model: &Model,
     geom: &PickerGeometry,
     state: &FilePicker,
@@ -437,7 +663,7 @@ fn draw_preview(
     let width = rect.width as usize;
     let ascii = model.glyphs.tier == IconTier::Ascii;
     put(
-        frame,
+        buf,
         Rect::new(rect.x, rect.y, rect.width, 1),
         Row::new()
             .text(model.glyphs.focus_bar(), pal.fg(TokenId::AccentSecondary), 1)
@@ -455,7 +681,7 @@ fn draw_preview(
     }
     let Some(info) = &state.preview else {
         preview_line(
-            frame,
+            buf,
             rect,
             &mut y,
             tr(lang, "没有选中项", "nothing selected"),
@@ -469,7 +695,7 @@ fn draw_preview(
         info.name.clone()
     };
     preview_line(
-        frame,
+        buf,
         rect,
         &mut y,
         &title_text,
@@ -478,7 +704,7 @@ fn draw_preview(
     match info.kind {
         EntryKind::Dir | EntryKind::Parent => {
             preview_line(
-                frame,
+                buf,
                 rect,
                 &mut y,
                 tr(lang, "目录", "Folder"),
@@ -491,20 +717,20 @@ fn draw_preview(
                 } else {
                     format!("{} folders{suffix} · {} files{suffix}", stats.dirs, stats.files)
                 };
-                preview_line(frame, rect, &mut y, &stats_text, pal.fg(TokenId::TextSecondary));
+                preview_line(buf, rect, &mut y, &stats_text, pal.fg(TokenId::TextSecondary));
             }
             preview_line(
-                frame,
+                buf,
                 rect,
                 &mut y,
                 &display_path(&info.path, state.home.as_deref()),
                 pal.fg(TokenId::TextMuted),
             );
             if let Some(note) = &info.note {
-                preview_line(frame, rect, &mut y, note, pal.fg(TokenId::StateWarning));
+                preview_line(buf, rect, &mut y, note, pal.fg(TokenId::StateWarning));
             } else if info.sub_entries.is_empty() && info.dir_stats.is_some() {
                 preview_line(
-                    frame,
+                    buf,
                     rect,
                     &mut y,
                     tr(lang, "空文件夹", "empty folder"),
@@ -515,7 +741,7 @@ fn draw_preview(
                     if y >= rect.y + rect.height {
                         break;
                     }
-                    preview_line(frame, rect, &mut y, name, pal.fg(TokenId::TextSecondary));
+                    preview_line(buf, rect, &mut y, name, pal.fg(TokenId::TextSecondary));
                 }
             }
         }
@@ -524,22 +750,22 @@ fn draw_preview(
                 Some((w, h)) => format!("{} · {w}×{h}", image_format_label(info)),
                 None => tr(lang, "图片", "Image").to_string(),
             };
-            preview_line(frame, rect, &mut y, &kind_line, pal.fg(TokenId::AccentSecondary));
+            preview_line(buf, rect, &mut y, &kind_line, pal.fg(TokenId::AccentSecondary));
             let meta = format!(
                 "{} · {}",
                 human_size(info.size),
                 format_modified(info.modified)
             );
-            preview_line(frame, rect, &mut y, &meta, pal.fg(TokenId::TextSecondary));
+            preview_line(buf, rect, &mut y, &meta, pal.fg(TokenId::TextSecondary));
             preview_line(
-                frame,
+                buf,
                 rect,
                 &mut y,
                 &display_path(&info.path, state.home.as_deref()),
                 pal.fg(TokenId::TextMuted),
             );
             if let Some(note) = &info.note {
-                preview_line(frame, rect, &mut y, note, pal.fg(TokenId::StateWarning));
+                preview_line(buf, rect, &mut y, note, pal.fg(TokenId::StateWarning));
             }
             if let Some(pixels) = &info.pixels {
                 let can_draw = !ascii
@@ -550,7 +776,7 @@ fn draw_preview(
                     && pixels.width <= rect.width as u32
                     && y < rect.y + rect.height;
                 if can_draw {
-                    draw_pixels(frame, rect, &mut y, pixels);
+                    draw_pixels(buf, rect, &mut y, pixels);
                 }
             }
         }
@@ -568,15 +794,15 @@ fn draw_preview(
                 Some(ext) if !ext.is_empty() => format!("{kind_text} · {ext}"),
                 _ => kind_text.to_string(),
             };
-            preview_line(frame, rect, &mut y, &kind_line, pal.fg(TokenId::AccentSecondary));
+            preview_line(buf, rect, &mut y, &kind_line, pal.fg(TokenId::AccentSecondary));
             let meta = format!(
                 "{} · {}",
                 human_size(info.size),
                 format_modified(info.modified)
             );
-            preview_line(frame, rect, &mut y, &meta, pal.fg(TokenId::TextSecondary));
+            preview_line(buf, rect, &mut y, &meta, pal.fg(TokenId::TextSecondary));
             preview_line(
-                frame,
+                buf,
                 rect,
                 &mut y,
                 &display_path(&info.path, state.home.as_deref()),
@@ -584,7 +810,7 @@ fn draw_preview(
             );
             if state.mode == PickerMode::Image {
                 preview_line(
-                    frame,
+                    buf,
                     rect,
                     &mut y,
                     tr(
@@ -612,7 +838,7 @@ fn pixel_at(pixels: &PreviewPixels, x: u32, y: u32) -> [u8; 3] {
     pixels.data.get(index).copied().unwrap_or([0, 0, 0])
 }
 
-fn draw_pixels(frame: &mut Frame, rect: Rect, y: &mut u16, pixels: &PreviewPixels) {
+fn draw_pixels(buf: &mut Buffer, rect: Rect, y: &mut u16, pixels: &PreviewPixels) {
     let avail_rows = (rect.y + rect.height).saturating_sub(*y) as u32;
     let cell_rows = (pixels.height / 2).min(avail_rows);
     let px = rect.x + (rect.width - pixels.width as u16) / 2;
@@ -627,7 +853,7 @@ fn draw_pixels(frame: &mut Frame, rect: Rect, y: &mut u16, pixels: &PreviewPixel
             line = line.span(Span::styled("\u{2580}", style));
         }
         put(
-            frame,
+            buf,
             Rect::new(px, *y + row as u16, pixels.width as u16, 1),
             line.finish(pixels.width as usize),
         );
@@ -635,14 +861,14 @@ fn draw_pixels(frame: &mut Frame, rect: Rect, y: &mut u16, pixels: &PreviewPixel
     *y = y.saturating_add(cell_rows as u16);
 }
 
-fn preview_line(frame: &mut Frame, rect: Rect, y: &mut u16, value: &str, style: Style) {
+fn preview_line(buf: &mut Buffer, rect: Rect, y: &mut u16, value: &str, style: Style) {
     if *y >= rect.y + rect.height {
         return;
     }
     let width = rect.width as usize;
     let piece = text::truncate(value, width);
     put(
-        frame,
+        buf,
         Rect::new(rect.x, *y, rect.width, 1),
         Row::new().text(&piece, style, width).finish(width),
     );
@@ -669,7 +895,7 @@ fn picker_hint_text(state: &FilePicker, lang: Lang, ascii: bool) -> String {
 }
 
 fn draw_hints(
-    frame: &mut Frame,
+    buf: &mut Buffer,
     model: &Model,
     geom: &PickerGeometry,
     state: &FilePicker,
@@ -684,7 +910,7 @@ fn draw_hints(
     if geom.error_in_hints {
         if let Some(error) = &state.error {
             put(
-                frame,
+                buf,
                 geom.hints,
                 Row::new()
                     .text(&text::truncate(error, width), pal.fg(TokenId::StateDanger), width)
@@ -724,7 +950,7 @@ fn draw_hints(
         let hints = picker_hint_text(state, lang, ascii);
         row = row.text(&hints, pal.fg(TokenId::HintLabel), avail);
     }
-    put(frame, geom.hints, row.finish(width));
+    put(buf, geom.hints, row.finish(width));
 }
 
 fn edit_view(edit: &LineEdit, width: usize, ascii: bool) -> String {
@@ -766,3 +992,372 @@ fn edit_view(edit: &LineEdit, width: usize, ascii: bool) -> String {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Config, IconSet};
+    use crate::term::Caps;
+    use crate::theme;
+    use crate::tui::input::KeyMap;
+    use crate::tui::model::{Model, ModelInit};
+    use crate::tui::style::{Glyphs, Palette};
+    use image::{Rgb, RgbImage};
+    use std::fs;
+
+    fn test_model(tier: IconTier) -> Model {
+        let cfg = Config::default();
+        let resolved = theme::resolve(
+            &cfg.theme,
+            &cfg.theme_auto_dark,
+            &cfg.theme_auto_light,
+            false,
+            None,
+        );
+        let palette = Palette::new(resolved.tokens, ColorDepth::Truecolor, false);
+        let mut glyphs = Glyphs::resolve(IconSet::Unicode, true);
+        glyphs.tier = tier;
+        let keymap = KeyMap::from_config(&cfg);
+        let bands = cfg.graphics.spectrum_bands as usize;
+        let animations = cfg.ui.effective_animations() != crate::config::AnimationMode::Off;
+        Model::new(ModelInit {
+            cfg,
+            lang: Lang::Cn,
+            session: "test".into(),
+            palette,
+            glyphs,
+            keymap,
+            theme_name: resolved.name,
+            theme_source: resolved.source,
+            theme_warnings: resolved.warnings,
+            animations,
+            spectrum_bands: bands,
+            themes: Vec::new(),
+            caps: Caps::default(),
+            background: None,
+        })
+    }
+
+    fn picker_fixture(lang: Lang) -> (tempfile::TempDir, FilePicker) {
+        let dir = tempfile::tempdir().unwrap();
+        let img = RgbImage::from_pixel(40, 30, Rgb([220, 40, 40]));
+        img.save(dir.path().join("alpha.png")).unwrap();
+        fs::write(dir.path().join("beta.txt"), b"hello").unwrap();
+        fs::create_dir_all(dir.path().join("folder")).unwrap();
+        let state = FilePicker::new(PickerMode::Image, dir.path(), lang);
+        (dir, state)
+    }
+
+    fn select_named(state: &mut FilePicker, name: &str, lang: Lang) {
+        let index = state
+            .entries
+            .iter()
+            .position(|entry| entry.name == name)
+            .unwrap_or_else(|| panic!("entry {name} not found"));
+        state.sel = index;
+        state.scroll = 0;
+        state.refresh_preview(lang);
+    }
+
+    /// Row text with wide-glyph continuation cells skipped (like the UI
+    /// tests' text_of helper), so CJK labels read as contiguous strings.
+    fn row_text(buf: &Buffer, rect: Rect) -> String {
+        let mut out = String::new();
+        let mut x = rect.x;
+        let end = rect.x + rect.width;
+        while x < end {
+            let symbol = buf[(x, rect.y)].symbol();
+            out.push_str(symbol);
+            let step = text::width(symbol).max(1) as u16;
+            x += step;
+        }
+        out
+    }
+
+    fn cell_text(buf: &Buffer, rect: Rect) -> String {
+        let mut out = String::new();
+        for y in rect.y..rect.y + rect.height {
+            let row = Rect::new(rect.x, y, rect.width, 1);
+            out.push_str(&row_text(buf, row));
+            out.push('\n');
+        }
+        out
+    }
+
+    fn assert_outside_untouched(before: &Buffer, after: &Buffer, panel: Rect) {
+        let area = *before.area();
+        for y in area.y..area.y + area.height {
+            for x in area.x..area.x + area.width {
+                let inside = x >= panel.x
+                    && x < panel.x + panel.width
+                    && y >= panel.y
+                    && y < panel.y + panel.height;
+                if inside {
+                    continue;
+                }
+                assert_eq!(
+                    before[(x, y)].symbol(),
+                    after[(x, y)].symbol(),
+                    "outside panel symbol changed at ({x},{y})"
+                );
+                assert_eq!(
+                    before[(x, y)].style(),
+                    after[(x, y)].style(),
+                    "outside panel style changed at ({x},{y})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn kitty_mode_leaves_preview_image_rect_blank_and_keeps_hints() {
+        let lang = Lang::Cn;
+        let model = test_model(IconTier::Unicode);
+        let (_dir, mut state) = picker_fixture(lang);
+        select_named(&mut state, "alpha.png", lang);
+        assert!(state
+            .preview
+            .as_ref()
+            .and_then(|info| info.pixels.as_ref())
+            .is_some());
+
+        let area = Rect::new(0, 0, 80, 24);
+        let panel_rect = Rect::new(12, 4, 56, 16);
+        let before = Buffer::empty(area);
+        let mut kitty = Buffer::empty(area);
+        draw_titled_with_preview(&mut kitty, &model, panel_rect, &state, "上传背景图片", true);
+        assert_outside_untouched(&before, &kitty, panel_rect);
+
+        let geom = mini_geometry(panel_rect, &state, lang);
+        let preview = geom.preview.expect("56x16 preview column");
+        let image = preview_image_rect(&geom).expect("56x16 preview image rect");
+        assert!(image.width >= 8 && image.height >= 2);
+        for y in image.y..image.y + image.height {
+            for x in image.x..image.x + image.width {
+                assert_eq!(
+                    kitty[(x, y)].symbol(),
+                    " ",
+                    "Kitty image area must stay blank at ({x},{y})"
+                );
+            }
+        }
+        // Title, name and compact meta line stay above the image rectangle.
+        let title = row_text(
+            &kitty,
+            Rect::new(preview.x, preview.y, preview.width, 1),
+        );
+        assert!(title.contains("预览"), "title row: {title:?}");
+        let name = row_text(
+            &kitty,
+            Rect::new(preview.x, preview.y + 1, preview.width, 1),
+        );
+        assert!(name.contains("alpha.png"), "name row: {name:?}");
+        let meta = row_text(
+            &kitty,
+            Rect::new(preview.x, preview.y + 2, preview.width, 1),
+        );
+        assert!(meta.contains("40×30"), "meta row: {meta:?}");
+        assert!(image.y >= preview.y + 3);
+        // Widths never bleed into the image area.
+        assert_eq!(image.y, preview.y + 3);
+        // Hints row unchanged and still the bottom content row.
+        let hints = row_text(&kitty, geom.hints);
+        assert!(hints.contains("取消"), "hints row: {hints:?}");
+        assert_eq!(geom.hints.y, geom.content.y + geom.content.height - 1);
+        // Separator column sits between list and preview.
+        let sep_x = preview.x - 1;
+        for y in geom.body.y..geom.body.y + geom.body.height {
+            assert_eq!(kitty[(sep_x, y)].symbol(), model.glyphs.vline());
+        }
+        assert!(
+            !cell_text(&kitty, area).contains('▀'),
+            "Kitty mode must not paint half-block glyphs"
+        );
+    }
+
+    #[test]
+    fn non_kitty_mode_paints_clipped_half_blocks_only_inside_image_rect() {
+        let lang = Lang::Cn;
+        let model = test_model(IconTier::Unicode);
+        let (_dir, mut state) = picker_fixture(lang);
+        select_named(&mut state, "alpha.png", lang);
+        let area = Rect::new(0, 0, 80, 24);
+        let panel_rect = Rect::new(12, 4, 56, 16);
+        let before = Buffer::empty(area);
+        let mut buf = Buffer::empty(area);
+        draw_titled_with_preview(&mut buf, &model, panel_rect, &state, "上传背景图片", false);
+        assert_outside_untouched(&before, &buf, panel_rect);
+
+        let geom = mini_geometry(panel_rect, &state, lang);
+        let image = preview_image_rect(&geom).expect("preview image rect");
+        let pixels = state
+            .preview
+            .as_ref()
+            .and_then(|info| info.pixels.as_ref())
+            .expect("pixel preview");
+        assert!(
+            pixels.width > image.width as u32,
+            "fixture must exercise horizontal clipping ({} vs {})",
+            pixels.width,
+            image.width
+        );
+
+        let mut blocks = 0usize;
+        for y in area.y..area.y + area.height {
+            for x in area.x..area.x + area.width {
+                if buf[(x, y)].symbol() == "▀" {
+                    let inside = x >= image.x
+                        && x < image.x + image.width
+                        && y >= image.y
+                        && y < image.y + image.height;
+                    assert!(inside, "half block outside preview image rect at ({x},{y})");
+                    blocks += 1;
+                }
+            }
+        }
+        let expected_rows = (pixels.height / 2).min(image.height as u32);
+        let expected_cols = pixels.width.min(image.width as u32);
+        assert_eq!(blocks as u32, expected_rows * expected_cols);
+        assert!(blocks > 0);
+
+        // Text rows above the image remain text only.
+        let preview = geom.preview.unwrap();
+        let name = row_text(
+            &buf,
+            Rect::new(preview.x, preview.y + 1, preview.width, 1),
+        );
+        assert!(!name.contains('▀'));
+        let hints = row_text(&buf, geom.hints);
+        assert!(hints.contains("取消"));
+    }
+
+    #[test]
+    fn xs_panel_without_preview_matches_legacy_draw_titled() {
+        let lang = Lang::Cn;
+        let model = test_model(IconTier::Unicode);
+        let (_dir, mut state) = picker_fixture(lang);
+        select_named(&mut state, "alpha.png", lang);
+        // 46x12 terminal -> upload_panel_rect is 42x8 (inner 40, body 3).
+        let area = Rect::new(0, 0, 46, 12);
+        let panel_rect = Rect::new(2, 2, 42, 8);
+        let geom_mini = mini_geometry(panel_rect, &state, lang);
+        assert!(geom_mini.preview.is_none());
+        assert!(preview_image_rect(&geom_mini).is_none());
+
+        let mut legacy = Buffer::empty(area);
+        draw_titled(&mut legacy, &model, panel_rect, &state, "上传背景图片");
+        let mut mini = Buffer::empty(area);
+        draw_titled_with_preview(&mut mini, &model, panel_rect, &state, "上传背景图片", true);
+        let mut mini_fallback = Buffer::empty(area);
+        draw_titled_with_preview(
+            &mut mini_fallback,
+            &model,
+            panel_rect,
+            &state,
+            "上传背景图片",
+            false,
+        );
+
+        for y in area.y..area.y + area.height {
+            for x in area.x..area.x + area.width {
+                assert_eq!(
+                    legacy[(x, y)].symbol(),
+                    mini[(x, y)].symbol(),
+                    "xs symbol ({x},{y})"
+                );
+                assert_eq!(
+                    legacy[(x, y)].style(),
+                    mini[(x, y)].style(),
+                    "xs style ({x},{y})"
+                );
+                assert_eq!(legacy[(x, y)].symbol(), mini_fallback[(x, y)].symbol());
+                assert_eq!(legacy[(x, y)].style(), mini_fallback[(x, y)].style());
+            }
+        }
+        let hints = row_text(&mini, geom_mini.hints);
+        assert!(hints.contains("取消"), "hints row: {hints:?}");
+        assert!(!cell_text(&mini, area).contains('▀'));
+    }
+
+    #[test]
+    fn wide_mini_panel_renders_preview_text_and_never_overlaps_image_or_hints() {
+        let lang = Lang::Cn;
+        let model = test_model(IconTier::Unicode);
+        let (_dir, mut state) = picker_fixture(lang);
+        for (w, h, panel_x, panel_y) in [(56u16, 16u16, 4u16, 3u16), (72, 18, 2, 2)] {
+            let area = Rect::new(0, 0, w + 8, h + 6);
+            let panel_rect = Rect::new(panel_x, panel_y, w, h);
+            let before = Buffer::empty(area);
+
+            // Image selected: title, name, meta above the blank Kitty rect.
+            select_named(&mut state, "alpha.png", lang);
+            let mut buf = Buffer::empty(area);
+            draw_titled_with_preview(&mut buf, &model, panel_rect, &state, "上传背景图片", true);
+            assert_outside_untouched(&before, &buf, panel_rect);
+            let geom = mini_geometry(panel_rect, &state, lang);
+            let preview = geom.preview.expect("preview column");
+            let image = preview_image_rect(&geom).expect("image rect");
+            let title = row_text(
+                &buf,
+                Rect::new(preview.x, preview.y, preview.width, 1),
+            );
+            assert!(title.contains("预览"), "w={w} title: {title:?}");
+            let name = row_text(
+                &buf,
+                Rect::new(preview.x, preview.y + 1, preview.width, 1),
+            );
+            assert!(name.contains("alpha.png"), "w={w} name: {name:?}");
+            let meta = row_text(
+                &buf,
+                Rect::new(preview.x, preview.y + 2, preview.width, 1),
+            );
+            assert!(meta.contains("40×30"), "w={w} meta: {meta:?}");
+            for y in image.y..image.y + image.height {
+                for x in image.x..image.x + image.width {
+                    assert_eq!(buf[(x, y)].symbol(), " ", "w={w} Kitty area must stay blank");
+                }
+            }
+            let hints = row_text(&buf, geom.hints);
+            assert!(hints.contains("取消"), "w={w} hints: {hints:?}");
+            assert_eq!(geom.hints.y, geom.content.y + geom.content.height - 1);
+
+            // Directory: folder hint text only, no pixels / no image request.
+            select_named(&mut state, "folder", lang);
+            let mut buf = Buffer::empty(area);
+            draw_titled_with_preview(&mut buf, &model, panel_rect, &state, "上传背景图片", true);
+            let geom = mini_geometry(panel_rect, &state, lang);
+            let preview = geom.preview.expect("preview column");
+            let name = row_text(
+                &buf,
+                Rect::new(preview.x, preview.y + 1, preview.width, 1),
+            );
+            assert!(name.contains("folder"), "w={w} folder name: {name:?}");
+            let kind = row_text(
+                &buf,
+                Rect::new(preview.x, preview.y + 2, preview.width, 1),
+            );
+            assert!(kind.contains("目录"), "w={w} folder kind: {kind:?}");
+            let image = preview_image_rect(&geom).expect("image rect");
+            for y in image.y..image.y + image.height {
+                for x in image.x..image.x + image.width {
+                    assert_eq!(buf[(x, y)].symbol(), " ", "non-image keeps image area blank");
+                }
+            }
+            assert!(!cell_text(&buf, area).contains('▀'));
+
+            // Regular file: file hint text only.
+            select_named(&mut state, "beta.txt", lang);
+            let mut buf = Buffer::empty(area);
+            draw_titled_with_preview(&mut buf, &model, panel_rect, &state, "上传背景图片", true);
+            let geom = mini_geometry(panel_rect, &state, lang);
+            let preview = geom.preview.expect("preview column");
+            let kind = row_text(
+                &buf,
+                Rect::new(preview.x, preview.y + 2, preview.width, 1),
+            );
+            assert!(kind.contains("文件"), "w={w} file kind: {kind:?}");
+            assert!(!cell_text(&buf, area).contains('▀'));
+        }
+    }
+}
+

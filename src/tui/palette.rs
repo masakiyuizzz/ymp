@@ -15,6 +15,7 @@ pub enum PaletteKind {
 }
 
 impl PaletteKind {
+    #[allow(dead_code)]
     pub fn tag(self) -> &'static str {
         match self {
             PaletteKind::Action => "ACT",

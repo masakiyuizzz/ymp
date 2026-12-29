@@ -92,6 +92,7 @@ pub fn fit(text: &str, max: usize) -> String {
 }
 
 /// Pad on the left up to `width` columns (numeric columns).
+#[allow(dead_code)]
 pub fn fit_left(text: &str, max: usize) -> String {
     let cut = truncate(text, max);
     let used = width(&cut);

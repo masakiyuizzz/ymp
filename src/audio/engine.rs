@@ -35,7 +35,9 @@ use crate::audio::worker::{
     self, new_wake, notify_wake, GainSettings, NextTrackSpec, TrackGainSpec, Wake, WorkerCmd,
     WorkerErrorKind, WorkerEvent, WorkerSettings,
 };
-use crate::config::{Config, ReplayGain, ResamplerQuality, SampleRate, VolumeCurve};
+use crate::config::{
+    Config, EqualizerSettings, ReplayGain, ResamplerQuality, SampleRate, VolumeCurve,
+};
 
 /// Runtime settings snapshot derived from [\`Config\`] (§8.2).
 #[derive(Clone, Debug, PartialEq)]
@@ -54,6 +56,9 @@ pub struct EngineSettings {
     pub replaygain: ReplayGain,
     pub replaygain_preamp_db: f32,
     pub replaygain_prevent_clipping: bool,
+    /// 10-band graphic equalizer (runtime-updatable without rebuilding the
+    /// output stream).
+    pub equalizer: EqualizerSettings,
 }
 
 impl EngineSettings {
@@ -74,6 +79,7 @@ impl EngineSettings {
             replaygain: cfg.playback.replaygain,
             replaygain_preamp_db: cfg.playback.replaygain_preamp_db,
             replaygain_prevent_clipping: cfg.playback.replaygain_prevent_clipping,
+            equalizer: cfg.audio.equalizer(),
         }
     }
 
@@ -155,6 +161,9 @@ pub enum AudioCommand {
     SetVolumeCurve(VolumeCurve),
     SetMuted(bool),
     ToggleMute,
+    /// Replace only the equalizer settings (takes effect on the next audio
+    /// buffer; no output-stream rebuild).
+    SetEqualizer(EqualizerSettings),
     Stop,
     /// Select an output device by name or UID (\`"default"\` for system default).
     SetDevice(String),
@@ -392,9 +401,17 @@ impl AudioEngine {
         let _ = self.send(AudioCommand::UpdateSettings(Box::new(settings)));
     }
 
-    /// Apply a configuration snapshot (runtime values replace current ones).
+    /// Apply a configuration snapshot (runtime values replace current ones,
+    /// including the equalizer).
     pub fn apply_config(&self, cfg: &Config) {
         self.update_settings(EngineSettings::from_config(cfg));
+    }
+
+    /// Update only the equalizer at runtime. Takes effect on the next audio
+    /// buffer through the lock-free `Shared` atomics; the output stream is
+    /// not rebuilt and the decode worker is not involved.
+    pub fn set_equalizer(&self, equalizer: &EqualizerSettings) {
+        let _ = self.send(AudioCommand::SetEqualizer(*equalizer));
     }
 
     /// Ask the engine to stop and wait for its threads to exit.
@@ -528,6 +545,9 @@ fn start_engine(settings: EngineSettings, backend: Box<dyn OutputBackend>) -> Au
     shared
         .volume_target_bits
         .store(settings.volume_target().to_bits(), Ordering::Relaxed);
+    // Publish the initial equalizer before any output stream / RenderCore is
+    // created so the first callback buffer configures from Shared.
+    shared.publish_equalizer(&settings.equalizer);
 
     let (cmd_tx, cmd_rx) = mpsc::channel::<AudioCommand>();
     let (ev_tx, ev_rx) = mpsc::channel::<AudioEvent>();
@@ -1018,6 +1038,7 @@ impl Engine {
                 let m = !self.settings.muted;
                 self.cmd_set_muted(m);
             }
+            AudioCommand::SetEqualizer(equalizer) => self.cmd_set_equalizer(equalizer),
             AudioCommand::Stop => self.cmd_stop(),
             AudioCommand::SetDevice(d) => {
                 let changed = self.settings.device != d || self.effective_device != d;
@@ -1285,6 +1306,14 @@ impl Engine {
         self.notify_worker();
     }
 
+    fn cmd_set_equalizer(&mut self, equalizer: EqualizerSettings) {
+        if self.settings.equalizer == equalizer {
+            return;
+        }
+        self.settings.equalizer = equalizer;
+        self.shared.publish_equalizer(&equalizer);
+    }
+
     fn cmd_update_settings(&mut self, new: EngineSettings) {
         let old = self.settings.clone();
         let device_changed = old.device != new.device
@@ -1292,6 +1321,7 @@ impl Engine {
             || old.output_buffer_ms != new.output_buffer_ms;
         let rate_changed = old.sample_rate != new.sample_rate;
         let device_name_changed = old.device != new.device;
+        let equalizer_changed = old.equalizer != new.equalizer;
         self.settings = new;
         if device_name_changed {
             self.effective_device = self.settings.device.clone();
@@ -1301,6 +1331,9 @@ impl Engine {
             .store(self.settings.volume.min(100), Ordering::Relaxed);
         self.shared.muted.store(self.settings.muted, Ordering::Relaxed);
         self.publish_volume_target();
+        if equalizer_changed {
+            self.shared.publish_equalizer(&self.settings.equalizer);
+        }
         let _ = self
             .worker_tx
             .send(WorkerCmd::UpdateSettings(self.settings.worker_settings()));

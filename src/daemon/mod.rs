@@ -24,6 +24,7 @@ mod actor;
 pub mod backend;
 pub mod client;
 mod fsutil;
+pub mod online;
 mod playlist;
 pub mod protocol;
 pub mod runtime;
@@ -36,17 +37,32 @@ pub use backend::{
     SessionBackend,
 };
 pub use client::{ClientError, SessionClient};
+pub use online::{
+    auth_snapshot_dto, default_home_for_paths, expand_online_dir, online_notice_from_error,
+    online_paths_from_config, online_quality, online_quality_from_config,
+    online_settings_from_config, protocol_quality, provider_error_code, rpc_error_from_provider,
+    AuthUpdate, CacheSweep, OnlineHost,
+};
 pub use spectrum::{Analyzer as SpectrumAnalyzer, SpectrumSettings};
 pub use protocol::exit_code;
 pub use protocol::{
-    validate_session_name, ClientHello, ClientMessage, ClientRole, ErrorCode, HelloError,
-    LibraryTrack, LibraryUpdate, LibraryView, Notice, NoticeKind, PlaybackState,
+    validate_session_name, ClientHello, ClientMessage, ClientRole, EqualizerDto, ErrorCode,
+    HelloError, LibraryTrack, LibraryUpdate, LibraryView, Notice, NoticeKind, OnlineAccountInfo,
+    OnlineAlbumDto, OnlineAlbumRefDto, OnlineAlbumSummaryDto, OnlineArtistDetailDto,
+    OnlineArtistDto, OnlineArtistOrder, OnlineArtistSummaryDto, OnlineAudioDto,
+    OnlineAuthSnapshotDto, OnlineAuthState, OnlineCacheReportDto, OnlineCachedAudioDto,
+    OnlineCoverDto, OnlineDownloadDto, OnlineLikedSongsDto, OnlineLoginQrPollDto,
+    OnlineLoginQrStartDto, OnlineLyricsDto, OnlineNoticeEvent, OnlinePage, OnlinePlaylistCoverDto,
+    OnlinePlaylistDetailDto, OnlinePlaylistDto, OnlineSongLikeDto,
+    OnlineProgressEvent, OnlineQuality, OnlineQrMatrixDto, OnlineQrPollState, OnlineQueueAction,
+    OnlineQueueResult, OnlineSearchKind, OnlineSearchResultDto, OnlineStatusDto,
+    OnlineTrackDto, OnlineTransferKind, OnlineTransferStage, OnlineVipHint, PlaybackState,
     PlaylistAction, PlaylistDetail, PlaylistEntry, PlaylistInfo, QueueAction, QueueEntry,
-    QueueSnapshot, RpcCommand, RpcError, RpcResult,
-    SeekSpec, ServerHello, ServerMessage, SessionEvent, SessionEventKind, SessionInfo,
-    SessionRequest, SessionResponse, ShutdownReason, StatusSnapshot, TrackInfo, VolumeSpec,
-    MuteSpec, APP_VERSION, DEFAULT_SESSION_NAME, INTERNAL_DAEMON_FLAG, MAX_MESSAGE_BYTES,
-    PROTOCOL_NAME, PROTOCOL_VERSION, SESSION_FLAG,
+    QueueSnapshot, RpcCommand, RpcError, RpcResult, SecretString, SeekSpec, ServerHello,
+    ServerMessage, SessionEvent, SessionEventKind, SessionInfo, SessionRequest, SessionResponse,
+    ShutdownReason, StatusSnapshot, TrackInfo, VolumeSpec, MuteSpec, APP_VERSION,
+    DEFAULT_SESSION_NAME, INTERNAL_DAEMON_FLAG, MAX_MESSAGE_BYTES, PROTOCOL_NAME,
+    PROTOCOL_VERSION, SESSION_FLAG,
 };
 pub use runtime::{
     daemon_args, daemon_command, ensure_daemon_session, run_daemon_session,

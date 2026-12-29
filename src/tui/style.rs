@@ -1,5 +1,7 @@
 //! Palette and symbol tiers for the new TUI (design §3.2 / §3.4).
 
+#![allow(dead_code)]
+
 use ratatui::style::{Color, Modifier, Style};
 
 use crate::config::IconSet;

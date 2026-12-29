@@ -735,6 +735,9 @@ impl ThemeTokens {
 /// Names of the built-in themes.
 pub const BUILTIN_THEMES: [&str; 4] = ["midnight", "paper", "glass", "amber"];
 
+/// Default theme name for v0.0.3 (warm paper, matching [`crate::config::Config`]).
+pub const DEFAULT_THEME: &str = "paper";
+
 /// Built-in theme by name.
 pub fn builtin(name: &str) -> Option<ThemeTokens> {
     match name {
@@ -790,7 +793,9 @@ fn builtin_midnight() -> ThemeTokens {
 fn builtin_paper() -> ThemeTokens {
     use Ansi16::*;
     let mut t = ThemeTokens::new("paper", ThemeBase::Light);
-    t.set(TokenId::BgBase, TokenColor::none(Default));
+    // Paint the warm paper base explicitly so the default theme stays readable
+    // on dark terminals (glass remains the transparent-terminal theme).
+    t.set(TokenId::BgBase, TokenColor::rgb(0xFBF1C7, 230, Default));
     t.set(TokenId::BgSurface, TokenColor::rgb(0xFBF1C7, 230, Default));
     t.set(TokenId::BgElevated, TokenColor::rgb(0xF2E5BC, 223, Default));
     t.set(TokenId::BgScrim, TokenColor::rgb(0xEBDBB2, 187, Default));
@@ -934,6 +939,8 @@ pub enum BackgroundFit {
 }
 
 impl BackgroundFit {
+    pub const ALL: [Self; 4] = [Self::Cover, Self::Contain, Self::Stretch, Self::Center];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Cover => "cover",
@@ -951,6 +958,26 @@ impl BackgroundFit {
             "center" => Some(Self::Center),
             _ => None,
         }
+    }
+
+    pub fn allowed() -> String {
+        Self::ALL
+            .iter()
+            .map(|v| v.as_str())
+            .collect::<Vec<_>>()
+            .join(" | ")
+    }
+}
+
+impl Default for BackgroundFit {
+    fn default() -> Self {
+        Self::Cover
+    }
+}
+
+impl fmt::Display for BackgroundFit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -1862,8 +1889,19 @@ mod tests {
         // Gruvbox Light inspired warm paper.
         let t = builtin("paper").unwrap();
         assert_eq!(t.base(), ThemeBase::Light);
-        assert!(t.get(TokenId::BgBase).is_none(), "paper does not paint bg.base");
-        assert_eq!(t.ratatui(TokenId::BgBase, ColorDepth::Truecolor), None);
+        assert_eq!(
+            hex_of(&t, TokenId::BgBase),
+            Some(0xFBF1C7),
+            "paper paints a warm paper bg.base"
+        );
+        assert_eq!(
+            t.ratatui(TokenId::BgBase, ColorDepth::Truecolor),
+            Some(Color::Rgb(0xFB, 0xF1, 0xC7))
+        );
+        assert_eq!(
+            t.get(TokenId::BgBase).ansi256,
+            crate::theme::nearest_ansi256([0xFB, 0xF1, 0xC7])
+        );
         for (id, hex) in [
             (TokenId::BgSurface, 0xFBF1C7),
             (TokenId::BgElevated, 0xF2E5BC),
@@ -2196,13 +2234,10 @@ mod tests {
             let surface = rgb(&t, TokenId::BgSurface);
             let elevated = rgb(&t, TokenId::BgElevated);
             let selection = rgb(&t, TokenId::BgSelection);
-            // bg.base may be "none" (terminal default); test against the
-            // terminal background the theme is designed for.
-            let base = t.hex(TokenId::BgBase).unwrap_or(if name == "paper" {
-                [0xFB, 0xF1, 0xC7]
-            } else {
-                [0x0B, 0x0D, 0x12]
-            });
+            // glass keeps bg.base = "none" (terminal default): test its text
+            // against the dark terminal background it is designed for. Every
+            // other built-in theme (paper included) paints its own bg.base.
+            let base = t.hex(TokenId::BgBase).unwrap_or([0x0B, 0x0D, 0x12]);
 
             for (label, bg) in [
                 ("base", base),
@@ -2504,5 +2539,66 @@ base = "dark"
         assert!(!text.contains("background_"), "{text}");
         assert!(text.contains("# keep"), "{text}");
         assert!(parse_theme_toml(&text, "midnight.toml").unwrap().background.is_none());
+    }
+
+    #[test]
+    fn default_theme_paper_resolves_without_warnings_and_has_every_token() {
+        assert_eq!(DEFAULT_THEME, "paper");
+        assert!(BUILTIN_THEMES.contains(&DEFAULT_THEME));
+        let dir = tempfile::tempdir().unwrap();
+        let themes = dir.path().join("themes");
+        for light in [false, true] {
+            let resolved = resolve(DEFAULT_THEME, "midnight", "paper", light, Some(&themes));
+            assert_eq!(resolved.name, "paper");
+            assert_eq!(resolved.source, ThemeSource::Builtin);
+            assert!(!resolved.has_warnings(), "{:?}", resolved.warnings);
+            assert!(resolved.background.is_none());
+            assert_eq!(resolved.tokens.name(), "paper");
+            assert_eq!(resolved.tokens.base(), ThemeBase::Light);
+            assert_eq!(resolved.tokens.iter().count(), TOKEN_COUNT);
+        }
+        // The UI consumes spectrum and background-adjacent tokens from tokens.
+        let tokens = resolve(DEFAULT_THEME, "midnight", "paper", true, None).tokens;
+        for id in [
+            TokenId::BgSurface,
+            TokenId::BgElevated,
+            TokenId::BgScrim,
+            TokenId::BgSelection,
+            TokenId::TextPrimary,
+            TokenId::AccentPrimary,
+            TokenId::SpectrumLow,
+            TokenId::SpectrumMid,
+            TokenId::SpectrumHigh,
+            TokenId::SpectrumPeak,
+            TokenId::ProgressPlayed,
+            TokenId::ProgressTrack,
+            TokenId::ProgressHead,
+            TokenId::ProgressTick,
+            TokenId::HintKey,
+            TokenId::HintLabel,
+        ] {
+            assert!(tokens.get(id).hex.is_some(), "{id:?} missing from paper");
+        }
+        // The default paper theme paints warm paper bg.base itself, so dark
+        // terminals do not end up with dark ink on a dark background.
+        assert_eq!(tokens.hex(TokenId::BgBase), Some([0xFB, 0xF1, 0xC7]));
+        assert_eq!(
+            tokens.ratatui(TokenId::BgBase, ColorDepth::Truecolor),
+            Some(Color::Rgb(0xFB, 0xF1, 0xC7))
+        );
+    }
+
+    #[test]
+    fn background_fit_allowed_parse_and_display_round_trip() {
+        assert_eq!(BackgroundFit::allowed(), "cover | contain | stretch | center");
+        assert_eq!(BackgroundFit::ALL.len(), 4);
+        for fit in BackgroundFit::ALL {
+            assert_eq!(BackgroundFit::parse(fit.as_str()), Some(fit));
+            assert_eq!(fit.to_string(), fit.as_str());
+            assert_eq!(BackgroundFit::parse(&format!(" {} ", fit.as_str())), Some(fit));
+        }
+        assert_eq!(BackgroundFit::parse("fill"), None);
+        assert_eq!(BackgroundFit::parse(""), None);
+        assert_eq!(BackgroundFit::default(), BackgroundFit::Cover);
     }
 }

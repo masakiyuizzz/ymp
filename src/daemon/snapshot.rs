@@ -3,14 +3,24 @@
 //! The snapshot lives at Paths::session_state(name). Writes are atomic
 //! (same-directory temp file + rename, mode 0600). Corrupt or unsupported
 //! snapshots are moved aside to <file>.bak and ignored instead of crashing.
+//!
+//! Remote (online) queue entries are persisted as their reserved
+//! `online://<provider>/<kind>/<id>` URI strings inside `queue` / `now`,
+//! plus an optional `remote_tracks` map carrying the full `Track` metadata
+//! (title/artist/album/duration) so restored remote entries keep their
+//! display metadata even when the cache was cleared. Local snapshots without
+//! remote tracks serialize byte-identically to before (`remote_tracks` is
+//! omitted when empty; missing field on load defaults to empty). Online
+//! auth/enabled state is never stored in the snapshot.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::core::{PlaybackOrder, Repeat};
+use crate::core::{PlaybackOrder, Repeat, Track};
 use super::fsutil::write_atomic;
 
 /// Snapshot schema version currently written and understood.
@@ -33,6 +43,11 @@ pub struct SessionSnapshot {
     pub volume: u8,
     pub muted: bool,
     pub updated_at: String,
+    /// Metadata for remote queue entries keyed by their `online://` URI.
+    /// Omitted from JSON when empty so local-only snapshots keep the exact
+    /// legacy shape.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub remote_tracks: BTreeMap<String, Track>,
 }
 
 impl SessionSnapshot {
@@ -49,6 +64,7 @@ impl SessionSnapshot {
             volume,
             muted: false,
             updated_at: String::new(),
+            remote_tracks: BTreeMap::new(),
         }
     }
 }
@@ -139,6 +155,7 @@ mod tests {
             volume: 80,
             muted: true,
             updated_at: "2026-12-24T23:00:00Z".into(),
+            remote_tracks: BTreeMap::new(),
         }
     }
 
@@ -213,6 +230,34 @@ mod tests {
                 assert!(!path.exists());
             }
             other => panic!("expected ignored, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn remote_queue_entries_round_trip_and_legacy_snapshots_still_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("remote.json");
+        let uri = "online://netease/song/12345";
+        let mut remote = Track::new(uri).with_title("Remote Song").with_duration_ms(3210);
+        remote.artist = "Remote Artist".into();
+        let mut snap = sample();
+        snap.queue.push(uri.to_string());
+        snap.remote_tracks.insert(uri.to_string(), remote.clone());
+        save_snapshot(&path, &snap).unwrap();
+        assert_eq!(load_snapshot(&path), SnapshotLoad::Loaded(snap.clone()));
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("\"remote_tracks\""), "{raw}");
+        assert!(raw.contains("online://netease/song/12345"), "{raw}");
+
+        // A snapshot without remote_tracks (legacy local-only file) loads.
+        let legacy = r#"{"version":1,"library_roots":[],"queue":["/m/a.flac"],"queue_pos":0,"order":"seq","repeat":"off","now":"/m/a.flac","position_ms":0,"volume":70,"muted":false,"updated_at":""}"#;
+        fs::write(&path, legacy).unwrap();
+        match load_snapshot(&path) {
+            SnapshotLoad::Loaded(loaded) => {
+                assert_eq!(loaded.queue, vec!["/m/a.flac".to_string()]);
+                assert!(loaded.remote_tracks.is_empty());
+            }
+            other => panic!("expected loaded, got {other:?}"),
         }
     }
 

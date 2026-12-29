@@ -52,13 +52,16 @@ impl KeyMap {
         self.keys_for(action).first().map(String::as_str)
     }
 
-    /// `n / tab`, or an em dash when the action is unbound (design §4.14).
+    /// `n / Tab`, or an em dash when the action is unbound (design §4.14).
     pub fn display_keys(&self, action: &str) -> String {
         let keys = self.keys_for(action);
         if keys.is_empty() {
             return "\u{2014}".to_string();
         }
-        keys.join(" / ")
+        keys.iter()
+            .map(|key| pretty_key(key))
+            .collect::<Vec<_>>()
+            .join(" / ")
     }
 
     #[allow(dead_code)]
@@ -76,6 +79,72 @@ impl KeyMap {
         }
         None
     }
+}
+
+/// Human key label matching the design table: `space` → `Space`, `ctrl+f` →
+/// `Ctrl+F`, `shift+left` → `Shift+←`, `f5` → `F5`. Single characters keep
+/// their case (`G` stays `G`, `g` stays `g`).
+pub fn pretty_key(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    if raw.chars().count() == 1 {
+        return raw.to_string();
+    }
+    let named = |part: &str| -> Option<&'static str> {
+        Some(match part {
+            "space" => "Space",
+            "enter" => "Enter",
+            "esc" => "Esc",
+            "tab" => "Tab",
+            "backtab" => "Shift+Tab",
+            "up" => "↑",
+            "down" => "↓",
+            "left" => "←",
+            "right" => "→",
+            "pgup" => "PgUp",
+            "pgdn" => "PgDn",
+            "home" => "Home",
+            "end" => "End",
+            "delete" => "Del",
+            "insert" => "Ins",
+            "backspace" => "Backspace",
+            _ => return None,
+        })
+    };
+    let mut parts: Vec<String> = Vec::new();
+    for part in raw.split('+') {
+        if part.is_empty() {
+            parts.push("+".to_string());
+            continue;
+        }
+        if let Some(label) = match part {
+            "ctrl" => Some("Ctrl"),
+            "alt" => Some("Alt"),
+            "shift" => Some("Shift"),
+            _ => None,
+        } {
+            parts.push(label.to_string());
+            continue;
+        }
+        if let Some(label) = named(part) {
+            parts.push(label.to_string());
+            continue;
+        }
+        let is_fn = part.len() >= 2
+            && part.starts_with('f')
+            && part[1..].chars().all(|c| c.is_ascii_digit());
+        if is_fn {
+            parts.push(format!("F{}", &part[1..]));
+            continue;
+        }
+        if raw.contains('+') && part.chars().count() == 1 {
+            parts.push(part.to_uppercase());
+        } else {
+            parts.push(part.to_string());
+        }
+    }
+    parts.join("+")
 }
 
 fn format_key(ctrl: bool, alt: bool, shift: bool, base: &str) -> String {

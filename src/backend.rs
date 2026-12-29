@@ -33,10 +33,17 @@ use crate::core::library::{
 };
 use crate::core::playlist;
 use crate::core::{CoverProbeStats, LibrarySnapshot, Track};
+use crate::core::track_source::{is_remote_path, netease_song_id};
 use crate::daemon::backend::{
     absolutize, BackendCommand, BackendEvent, BackendEventTx, SessionBackend,
 };
+use crate::daemon::online::{
+    default_home_for_paths, lookup_cached_audio_in, online_paths_from_config,
+    online_settings_from_config, track_for_remote_uri,
+};
 use crate::daemon::spectrum::{Analyzer, SpectrumSettings};
+use crate::online::cache::CacheLayout;
+use crate::online::Quality as OnlineQualityTier;
 
 /// Environment switch used by the process smoke test (and useful for headless
 /// debugging): YMP_AUDIO_VIRTUAL=1 replaces CoreAudio with the virtual sink
@@ -104,6 +111,14 @@ pub struct RealSessionBackend {
     spectrum_settings: SpectrumSettings,
     spectrum_active: Arc<AtomicBool>,
     spectrum_frames: Arc<AtomicU64>,
+    /// Resolved online cache directory (online provider integration).
+    online_cache_dir: PathBuf,
+    online_cache: CacheLayout,
+    /// Current online quality tier (kept in sync with `online_set_quality`).
+    online_quality: RwLock<OnlineQualityTier>,
+    /// Maps local cached files back to their remote URI so engine errors for a
+    /// remote track are reported with the track's real (remote) path.
+    playback_aliases: Arc<Mutex<HashMap<PathBuf, PathBuf>>>,
 }
 
 impl RealSessionBackend {
@@ -151,6 +166,10 @@ impl RealSessionBackend {
         let roots = effective_roots_for(&default_root, &initial_roots);
         let snapshot = initial_snapshot(&settings, &paths, &roots);
         let gapless = config.playback.gapless;
+        let online_home = default_home_for_paths(&paths);
+        let online_paths = online_paths_from_config(&config, &paths, online_home.as_deref(), &cwd);
+        let online_settings = online_settings_from_config(&config);
+        let online_cache = CacheLayout::new(&online_paths.cache_dir);
         Arc::new(Self {
             engine: Arc::new(engine),
             paths,
@@ -177,6 +196,10 @@ impl RealSessionBackend {
             spectrum_settings: SpectrumSettings::from_config(&config.graphics),
             spectrum_active: Arc::new(AtomicBool::new(false)),
             spectrum_frames: Arc::new(AtomicU64::new(0)),
+            online_cache_dir: online_paths.cache_dir,
+            online_cache,
+            online_quality: RwLock::new(online_settings.quality),
+            playback_aliases: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -316,8 +339,78 @@ impl RealSessionBackend {
         self.maybe_spawn_scan();
     }
 
+    fn online_quality(&self) -> OnlineQualityTier {
+        match self.online_quality.read() {
+            Ok(guard) => *guard,
+            Err(poison) => *poison.into_inner(),
+        }
+    }
+
+    fn set_online_quality(&self, quality: OnlineQualityTier) {
+        match self.online_quality.write() {
+            Ok(mut guard) => *guard = quality,
+            Err(poison) => *poison.into_inner() = quality,
+        }
+    }
+
+    /// Register the cached-file -> remote-URI alias used to translate engine
+    /// events (Started/Error) back to the queue's remote track path.
+    fn register_alias(&self, cached_path: &Path, remote_path: &Path) {
+        if let Ok(mut aliases) = self.playback_aliases.lock() {
+            aliases.insert(cached_path.to_path_buf(), remote_path.to_path_buf());
+        }
+    }
+
+    /// Map a track path to the file handed to the audio engine: local paths
+    /// are unchanged; remote URIs resolve to the cached audio file (exact
+    /// configured quality first, then the best cached fallback tier). Returns
+    /// None when a remote track has no cached audio yet.
+    fn resolve_playback_path(&self, track_path: &Path) -> Option<PathBuf> {
+        if !is_remote_path(track_path) {
+            return Some(track_path.to_path_buf());
+        }
+        let track_id = netease_song_id(track_path)?;
+        let cached =
+            lookup_cached_audio_in(&self.online_cache, track_id, self.online_quality())?;
+        self.register_alias(&cached.path, track_path);
+        Some(cached.path)
+    }
+
+    fn track_for_remote_path(&self, uri: &Path) -> Track {
+        track_for_remote_uri(uri, &self.online_cache_dir)
+    }
+
     fn cmd_load(&self, track: Track, position_ms: u64, autoplay: bool) {
-        let path = track.path.clone();
+        let Some(path) = self.resolve_playback_path(&track.path) else {
+            // Remote track not cached yet: report a track-level error carrying
+            // the remote URI. The actor keeps remote items on failure (never
+            // auto-skips them) and pauses with a structured notice.
+            self.emit(BackendEvent::Error {
+                message: format!(
+                    "online track has no cached audio yet: {}",
+                    track.path.display()
+                ),
+                track_error: true,
+                path: Some(track.path.clone()),
+            });
+            return;
+        };
+        self.cmd_load_resolved(path, position_ms, autoplay);
+    }
+
+    /// Load a remote track from the cache file already chosen by the actor.
+    fn cmd_load_cached(
+        &self,
+        track: Track,
+        cached_path: PathBuf,
+        position_ms: u64,
+        autoplay: bool,
+    ) {
+        self.register_alias(&cached_path, &track.path);
+        self.cmd_load_resolved(cached_path, position_ms, autoplay);
+    }
+
+    fn cmd_load_resolved(&self, path: PathBuf, position_ms: u64, autoplay: bool) {
         let seamless = {
             let mut st = match self.playback.lock() {
                 Ok(g) => g,
@@ -349,7 +442,22 @@ impl RealSessionBackend {
         if !self.gapless {
             return;
         }
-        let path = track.map(|t| t.path);
+        // Remote tracks are preloaded only once their cached file exists;
+        // otherwise the successor slot is cleared until the cache is ready.
+        let path = track.and_then(|t| self.resolve_playback_path(&t.path));
+        self.set_next_path(path);
+    }
+
+    /// Preload the actor-resolved cached file for a remote successor.
+    fn cmd_set_next_cached(&self, track: Track, cached_path: PathBuf) {
+        if !self.gapless {
+            return;
+        }
+        self.register_alias(&cached_path, &track.path);
+        self.set_next_path(Some(cached_path));
+    }
+
+    fn set_next_path(&self, path: Option<PathBuf>) {
         let mut st = match self.playback.lock() {
             Ok(g) => g,
             Err(e) => e.into_inner(),
@@ -369,6 +477,12 @@ impl RealSessionBackend {
                 position_ms,
                 autoplay,
             } => self.cmd_load(track, position_ms, autoplay),
+            BackendCommand::LoadCached {
+                track,
+                cached_path,
+                position_ms,
+                autoplay,
+            } => self.cmd_load_cached(track, cached_path, position_ms, autoplay),
             BackendCommand::Play => self.engine.play(),
             BackendCommand::Pause => self.engine.pause(),
             BackendCommand::Stop => {
@@ -392,7 +506,15 @@ impl RealSessionBackend {
                 self.engine.set_volume(volume);
                 self.engine.set_muted(muted);
             }
+            BackendCommand::SetEqualizer(equalizer) => {
+                self.engine.set_equalizer(&equalizer);
+            }
             BackendCommand::SetNext { track } => self.cmd_set_next(track),
+            BackendCommand::SetNextCached {
+                track,
+                cached_path,
+            } => self.cmd_set_next_cached(track, cached_path),
+            BackendCommand::SetOnlineQuality { quality } => self.set_online_quality(quality),
             BackendCommand::SetLibraryRoots { roots } => self.cmd_set_roots(roots),
             BackendCommand::SetSpectrumActive(active) => {
                 self.spectrum_active.store(active, Ordering::SeqCst);
@@ -512,6 +634,13 @@ impl SessionBackend for RealSessionBackend {
         let mut out: Vec<Track> = Vec::new();
         let mut seen: HashSet<PathBuf> = HashSet::new();
         for raw in paths {
+            if is_remote_path(raw) {
+                let track = self.track_for_remote_path(raw);
+                if seen.insert(track.path.clone()) {
+                    out.push(track);
+                }
+                continue;
+            }
             let abs = absolutize(raw);
             let meta = std::fs::metadata(&abs).map_err(|e| {
                 format!("cannot access {}: {e}", abs.display())
@@ -566,6 +695,9 @@ impl SessionBackend for RealSessionBackend {
     }
 
     fn track_for_path(&self, path: &Path) -> Track {
+        if is_remote_path(path) {
+            return self.track_for_remote_path(path);
+        }
         let abs = absolutize(path);
         if let Some(track) = self.lookup_cached(&abs) {
             return track;
@@ -580,6 +712,9 @@ impl SessionBackend for RealSessionBackend {
     fn duration_ms(&self, track: &Track) -> Option<u64> {
         if track.duration_ms > 0 {
             return Some(track.duration_ms);
+        }
+        if is_remote_path(&track.path) {
+            return None;
         }
         let abs = absolutize(&track.path);
         if let Some(found) = self.lookup_cached(&abs) {
@@ -638,9 +773,10 @@ impl SessionBackend for RealSessionBackend {
         let events_arc = self.events.clone();
         let playback = self.playback.clone();
         let stop = self.stop.clone();
+        let aliases = self.playback_aliases.clone();
         if let Ok(handle) = thread::Builder::new()
             .name(format!("ymp-backend-{}", self.session))
-            .spawn(move || bridge_loop(weak, events_arc, playback, stop))
+            .spawn(move || bridge_loop(weak, events_arc, playback, stop, aliases))
         {
             if let Ok(mut slot) = self.bridge.lock() {
                 *slot = Some(handle);
@@ -723,6 +859,7 @@ fn bridge_loop(
     events: Arc<Mutex<Option<BackendEventTx>>>,
     playback: Arc<Mutex<BridgeState>>,
     stop: Arc<AtomicBool>,
+    aliases: Arc<Mutex<HashMap<PathBuf, PathBuf>>>,
 ) {
     let Some(first) = weak.upgrade() else {
         return;
@@ -749,7 +886,7 @@ fn bridge_loop(
         }
         let alive = engine.is_alive();
         for ev in pending.drain(..) {
-            handle_audio_event(ev, &events, &playback);
+            handle_audio_event(ev, &events, &playback, &aliases);
         }
         if last_poll.elapsed() >= POSITION_POLL_INTERVAL {
             last_poll = Instant::now();
@@ -762,13 +899,28 @@ fn bridge_loop(
     }
 }
 
+/// Translate a cached-file path back to its remote URI when the engine path
+/// came from a remote track resolution (no-op for local files).
+fn alias_path(
+    aliases: &Arc<Mutex<HashMap<PathBuf, PathBuf>>>,
+    path: &Path,
+) -> PathBuf {
+    aliases
+        .lock()
+        .ok()
+        .and_then(|map| map.get(path).cloned())
+        .unwrap_or_else(|| path.to_path_buf())
+}
+
 fn handle_audio_event(
     event: AudioEvent,
     events: &Arc<Mutex<Option<BackendEventTx>>>,
     playback: &Arc<Mutex<BridgeState>>,
+    aliases: &Arc<Mutex<HashMap<PathBuf, PathBuf>>>,
 ) {
     match event {
         AudioEvent::Started { path, .. } => {
+            let reported = alias_path(aliases, &path);
             let mut st = match playback.lock() {
                 Ok(g) => g,
                 Err(e) => e.into_inner(),
@@ -782,7 +934,7 @@ fn handle_audio_event(
             st.loading_from_track_id = None;
             st.last_position_ms = u64::MAX;
             drop(st);
-            send_event(events, BackendEvent::Started { path });
+            send_event(events, BackendEvent::Started { path: reported });
         }
         AudioEvent::Ended { path, .. } => {
             let mut st = match playback.lock() {
@@ -871,7 +1023,7 @@ fn handle_audio_event(
                 BackendEvent::Error {
                     message: formatted,
                     track_error,
-                    path,
+                    path: path.map(|p| alias_path(aliases, &p)),
                 },
             );
         }
@@ -1105,6 +1257,42 @@ mod tests {
                 let _ = handle.join();
             }
         }
+    }
+
+    #[test]
+    fn set_equalizer_rpc_reaches_real_backend_and_validates() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(dir.path());
+        let cfg = base_config(false);
+        let (backend, _sink) = make_backend(&cfg, &paths, Vec::new());
+        let engine = backend.engine();
+        let mut server = start_server(&cfg, &paths, backend.clone(), "eq", Vec::new());
+        let mut client = ctl(&paths, "eq");
+
+        let dto = proto::EqualizerDto {
+            enabled: true,
+            preset: "bass".into(),
+            preamp_db: -2.0,
+            bands_db: [5.0, 5.0, 4.0, 2.5, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        };
+        let applied = client.set_equalizer(&dto).unwrap();
+        assert_eq!(applied, dto);
+        assert!(engine.is_alive(), "set_equalizer must keep the engine running");
+
+        let bad = proto::EqualizerDto {
+            preset: "nope".into(),
+            ..dto.clone()
+        };
+        match client.set_equalizer(&bad) {
+            Err(crate::daemon::ClientError::Rpc(err)) => {
+                assert_eq!(err.code, proto::ErrorCode::InvalidArgument);
+            }
+            other => panic!("expected invalid_argument, got {other:?}"),
+        }
+        assert!(engine.is_alive());
+
+        drop(client);
+        server.stop();
     }
 
     #[test]
@@ -1937,6 +2125,156 @@ mod tests {
         drop(pump);
         drop(c);
         server.stop();
+        backend.shutdown();
+    }
+
+    #[test]
+    fn remote_track_plays_from_cache_with_online_disabled_and_virtual_sink() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(dir.path());
+        let cache_dir = dir.path().join("cache");
+        let audio_dir = cache_dir.join("netease/audio/4242");
+        fs::create_dir_all(&audio_dir).unwrap();
+        // Cached at hires even though the configured tier is standard: the
+        // offline fallback (any cached quality) must find and play it.
+        write_wav(&audio_dir.join("hires.wav"), 48_000, 1.0, 440.0);
+
+        let mut cfg = base_config(true);
+        cfg.providers.netease.enabled = false;
+        cfg.providers.netease.quality = crate::config::NeteaseQuality::Standard;
+        cfg.providers.netease.cache.directory = cache_dir.to_string_lossy().into_owned();
+        cfg.providers.netease.download.directory =
+            dir.path().join("downloads").to_string_lossy().into_owned();
+        let (backend, sink) = make_backend(&cfg, &paths, vec![]);
+        let pump = Pump::start(&sink, 2);
+        let mut server = start_server(&cfg, &paths, backend.clone(), "remote", vec![]);
+        let mut c = ctl(&paths, "remote");
+
+        let played = c
+            .online_play(
+                proto::OnlineQueueAction::Replace,
+                vec![proto::OnlineTrackDto {
+                    id: 4242,
+                    title: "Cached Remote".into(),
+                    duration_ms: 1000,
+                    ..proto::OnlineTrackDto::default()
+                }],
+                Some(0),
+                true,
+            )
+            .unwrap();
+        assert_eq!(played.queue_len, 1);
+        let status = c.status().unwrap();
+        assert_eq!(status.state, proto::PlaybackState::Playing);
+        assert_eq!(
+            status.track.as_ref().unwrap().path,
+            "online://netease/song/4242"
+        );
+        assert_eq!(status.track.as_ref().unwrap().title, "Cached Remote");
+        // The engine must actually play the cached WAV (position advances).
+        assert!(
+            wait_until(Duration::from_secs(5), || c
+                .status()
+                .map(|s| s.position_ms > 0)
+                .unwrap_or(false)),
+            "remote cached track never started producing positions"
+        );
+        let online = c.online_status().unwrap();
+        assert!(
+            !online.worker_started,
+            "cached playback must not start the online worker"
+        );
+        assert_eq!(online.requests_sent, 0);
+        // Queue/status keep exposing the remote URI; the cache file is internal.
+        let queue = c.queue_snapshot().unwrap();
+        assert_eq!(queue.items[0].track.path, "online://netease/song/4242");
+
+        // Pause/resume keeps using the loaded cache file through the engine.
+        c.request_ack(RpcCommand::Pause).unwrap();
+        assert_eq!(c.status().unwrap().state, proto::PlaybackState::Paused);
+        c.request_ack(RpcCommand::Play {
+            paths: vec![],
+            autoplay: true,
+        })
+        .unwrap();
+        assert_eq!(c.status().unwrap().state, proto::PlaybackState::Playing);
+
+        drop(pump);
+        drop(c);
+        server.stop();
+        backend.shutdown();
+    }
+
+    #[test]
+    fn backend_online_quality_update_and_resolved_cache_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(dir.path());
+        let cache_dir = dir.path().join("cache");
+        let audio_dir = cache_dir.join("netease/audio/4242");
+        fs::create_dir_all(&audio_dir).unwrap();
+        let exhigh = audio_dir.join("exhigh.wav");
+        let hires = audio_dir.join("hires.wav");
+        write_wav(&exhigh, 48_000, 1.0, 440.0);
+        write_wav(&hires, 48_000, 1.0, 660.0);
+
+        let mut cfg = base_config(true);
+        cfg.providers.netease.enabled = false;
+        cfg.providers.netease.quality = crate::config::NeteaseQuality::Exhigh;
+        cfg.providers.netease.cache.directory = cache_dir.to_string_lossy().into_owned();
+        cfg.providers.netease.download.directory =
+            dir.path().join("downloads").to_string_lossy().into_owned();
+        let (backend, _sink) = make_backend(&cfg, &paths, vec![]);
+        let remote = PathBuf::from("online://netease/song/4242");
+
+        // Initial configured quality resolves the exhigh cache file.
+        assert_eq!(
+            backend.resolve_playback_path(&remote),
+            Some(exhigh.clone())
+        );
+
+        // Runtime quality update (mirrors online_set_quality) is honored for
+        // both Load and SetNext fallback resolution.
+        backend.command(BackendCommand::SetOnlineQuality {
+            quality: OnlineQualityTier::Hires,
+        });
+        assert_eq!(
+            backend.resolve_playback_path(&remote),
+            Some(hires.clone())
+        );
+        let track = Track::new(&remote);
+        backend.command(BackendCommand::SetNext {
+            track: Some(track.clone()),
+        });
+        assert_eq!(
+            backend.playback.lock().unwrap().next_requested.as_deref(),
+            Some(hires.as_path())
+        );
+
+        // Actor-resolved cached paths are used verbatim regardless of the
+        // backend's configured quality tier.
+        backend.command(BackendCommand::SetOnlineQuality {
+            quality: OnlineQualityTier::Standard,
+        });
+        backend.command(BackendCommand::LoadCached {
+            track: track.clone(),
+            cached_path: exhigh.clone(),
+            position_ms: 0,
+            autoplay: false,
+        });
+        assert!(backend
+            .playback_aliases
+            .lock()
+            .unwrap()
+            .get(&exhigh)
+            .is_some_and(|uri| uri == &remote));
+        backend.command(BackendCommand::SetNextCached {
+            track,
+            cached_path: hires.clone(),
+        });
+        assert_eq!(
+            backend.playback.lock().unwrap().next_requested.as_deref(),
+            Some(hires.as_path())
+        );
         backend.shutdown();
     }
 }

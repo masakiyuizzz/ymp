@@ -16,7 +16,10 @@ use crate::audio::engine::{
 use crate::audio::output::{VirtualOutputConfig, VirtualSink};
 use crate::audio::shared::PlaybackState;
 use crate::audio::worker::TrackGainSpec;
-use crate::config::{Config, ReplayGain, ResamplerQuality, SampleRate, VolumeCurve};
+use crate::config::{
+    Config, EqualizerPreset, EqualizerSettings, ReplayGain, ResamplerQuality, SampleRate,
+    VolumeCurve,
+};
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -734,6 +737,127 @@ fn replaygain_linear_tags_preamp_and_clipping_through_engine() {
         assert!(wait_buffered(&engine, &sink, &events, &mut evs, 48_000, 3000));
         let out = sink.fill(100, None);
         assert!((out[0] - 0.5).abs() < 1e-6, "off must be unity: {}", out[0]);
+        engine.shutdown();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Equalizer
+// ---------------------------------------------------------------------------
+
+#[test]
+fn equalizer_runtime_updates_through_engine_without_stream_rebuild() {
+    let dir = tempfile::tempdir().unwrap();
+    let wav = dir.path().join("eq_sine.wav");
+    // 4 s of 1 kHz sine at 48 kHz, amplitude 0.25 (i16 8192).
+    write_wav_i16(&wav, 48_000, 2, &sine_i16(48_000, 4.0, 1_000.0, 0.25, 2));
+    let (_, decoded) = decode_all(&wav);
+
+    // RMS gain in dB of one 0.1 s (4800-frame) left-channel window. An integer
+    // number of 1 kHz cycles makes the RMS ratio independent of phase.
+    fn measure_gain_db(sink: &VirtualSink, frames: usize) -> f32 {
+        let out = sink.fill(frames, None);
+        let mut sq = 0.0f64;
+        for f in out.chunks(2) {
+            sq += f64::from(f[0]) * f64::from(f[0]);
+        }
+        let rms = (sq / frames as f64).sqrt();
+        let input_rms = 0.25 / 2.0f64.sqrt();
+        (20.0 * (rms / input_rms).log10()) as f32
+    }
+
+    let mut cfg_on = base_config();
+    cfg_on.audio.equalizer_enabled = true;
+    cfg_on.audio.equalizer_preset = EqualizerPreset::Custom;
+    cfg_on.audio.equalizer_bands_db[5] = 6.0; // 1 kHz band
+
+    let (engine, sink, events) = spawn_virtual(&cfg_on, vcfg_48k());
+    let starts = sink.starts();
+    engine.load(&wav, 0);
+    let mut evs = Vec::new();
+    assert!(wait_buffered(&engine, &sink, &events, &mut evs, 100_000, 5000));
+
+    // 1) Initial EngineSettings.equalizer is published to Shared before the
+    // stream starts: +6 dB at 1 kHz from the first buffers.
+    let _ = sink.fill(4_800, None); // filter settling (0.1 s)
+    let initial_gain = measure_gain_db(&sink, 4_800);
+    assert!(
+        (initial_gain - 6.0).abs() < 0.5,
+        "initial configured EQ (+6 dB @ 1 kHz) measured {initial_gain} dB"
+    );
+    assert_eq!(sink.starts(), starts, "initial EQ must not rebuild the stream");
+
+    // 2) apply_config() with EQ disabled takes effect at runtime without a
+    // stream rebuild and restores the bypass path (~0 dB).
+    engine.apply_config(&base_config());
+    std::thread::sleep(Duration::from_millis(40));
+    let _ = sink.fill(4_800, None);
+    let bypass_gain = measure_gain_db(&sink, 4_800);
+    assert!(
+        bypass_gain.abs() < 0.05,
+        "apply_config(EQ disabled) measured {bypass_gain} dB"
+    );
+    assert_eq!(
+        sink.starts(),
+        starts,
+        "apply_config(EQ change) must not rebuild the stream"
+    );
+
+    // 3) AudioEngine::set_equalizer() alone: -6 dB at 1 kHz via a published
+    // version bump on Shared.
+    let mut cut_bands = [0.0f32; 10];
+    cut_bands[5] = -6.0;
+    let cut = EqualizerSettings {
+        enabled: true,
+        preset: EqualizerPreset::Custom,
+        preamp_db: 0.0,
+        bands_db: cut_bands,
+    };
+    engine.set_equalizer(&cut);
+    std::thread::sleep(Duration::from_millis(40));
+    let _ = sink.fill(4_800, None);
+    let cut_gain = measure_gain_db(&sink, 4_800);
+    assert!(
+        (cut_gain + 6.0).abs() < 0.5,
+        "set_equalizer(-6 dB @ 1 kHz) measured {cut_gain} dB"
+    );
+    assert_eq!(sink.starts(), starts);
+
+    // 4) update_settings() with preamp -6 dB and band +12 dB → net ~+6 dB at
+    // 1 kHz, again only via Shared atomics.
+    let mut settings = EngineSettings::from_config(&cfg_on);
+    settings.equalizer.preamp_db = -6.0;
+    settings.equalizer.bands_db[5] = 12.0;
+    engine.update_settings(settings);
+    std::thread::sleep(Duration::from_millis(40));
+    let _ = sink.fill(4_800, None);
+    let combined_gain = measure_gain_db(&sink, 4_800);
+    assert!(
+        (combined_gain - 6.0).abs() < 0.6,
+        "update_settings(preamp -6 dB + band +12 dB) measured {combined_gain} dB"
+    );
+    assert_eq!(
+        sink.starts(),
+        starts,
+        "equalizer-only updates never rebuild the stream"
+    );
+    assert_eq!(engine.state().state, PlaybackState::Playing);
+    engine.shutdown();
+
+    // 5) Default config (EQ off): the full engine path is bit-exact with the
+    // decoded PCM on the first 4800 frames.
+    {
+        let cfg = base_config();
+        let (engine, sink, events) = spawn_virtual(&cfg, vcfg_48k());
+        engine.load(&wav, 0);
+        let mut evs = Vec::new();
+        assert!(wait_buffered(&engine, &sink, &events, &mut evs, 100_000, 5000));
+        let out = sink.fill(4_800, None);
+        assert_eq!(
+            out[..],
+            decoded[..4_800 * 2],
+            "EQ-off engine output must equal decoded PCM bit-for-bit"
+        );
         engine.shutdown();
     }
 }

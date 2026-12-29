@@ -23,6 +23,8 @@ use toml_edit::{DocumentMut, ImDocument, Item, TableLike, Value};
 use crate::core::Preset;
 use crate::guide::GuideMode;
 use crate::i18n::Lang;
+use crate::theme::DEFAULT_THEME;
+pub use crate::theme::BackgroundFit;
 
 // ---------------------------------------------------------------------------
 // Generated string enums
@@ -95,6 +97,118 @@ string_enum!(
 );
 
 string_enum!(
+    /// `[audio] equalizer_preset`: built-in 10-band equalizer curve.
+    /// `custom` marks hand-edited bands and has no fixed curve.
+    EqualizerPreset {
+        Flat => "flat",
+        Pop => "pop",
+        Rock => "rock",
+        Jazz => "jazz",
+        Classical => "classical",
+        Bass => "bass",
+        Treble => "treble",
+        Vocal => "vocal",
+        Custom => "custom",
+    }
+);
+
+/// Center frequencies (Hz) of the 10 equalizer bands, in key order
+/// (`equalizer_band_31` … `equalizer_band_16000`).
+pub const EQ_BANDS_HZ: [u32; 10] = [31, 62, 125, 250, 500, 1_000, 2_000, 4_000, 8_000, 16_000];
+
+/// Config leaf names of the 10 band gains, parallel to [`EQ_BANDS_HZ`].
+pub const EQ_BAND_KEYS: [&str; 10] = [
+    "equalizer_band_31",
+    "equalizer_band_62",
+    "equalizer_band_125",
+    "equalizer_band_250",
+    "equalizer_band_500",
+    "equalizer_band_1000",
+    "equalizer_band_2000",
+    "equalizer_band_4000",
+    "equalizer_band_8000",
+    "equalizer_band_16000",
+];
+
+/// Inclusive lower bound for equalizer band gains and preamp (dB).
+pub const EQ_GAIN_MIN_DB: f32 = -12.0;
+/// Inclusive upper bound for equalizer band gains and preamp (dB).
+pub const EQ_GAIN_MAX_DB: f32 = 12.0;
+
+/// Preset gain curves in dB, in [`EQ_BANDS_HZ`] order. `custom` has no
+/// fixed curve and yields `None`.
+pub fn preset_bands(preset: EqualizerPreset) -> Option<[f32; 10]> {
+    match preset {
+        EqualizerPreset::Flat => Some([0.0; 10]),
+        EqualizerPreset::Pop => Some([1.5, 2.5, 3.0, 2.0, 0.5, -0.5, -0.5, 1.0, 2.5, 2.0]),
+        EqualizerPreset::Rock => Some([3.0, 2.5, 1.5, 0.0, -1.0, -1.0, 0.5, 2.0, 3.0, 3.5]),
+        EqualizerPreset::Jazz => Some([2.0, 1.5, 0.5, 1.0, -0.5, -0.5, 1.0, 1.5, 2.0, 2.5]),
+        EqualizerPreset::Classical => Some([2.0, 1.5, 0.5, 1.0, 0.0, 0.0, 0.5, 1.0, 1.5, 2.0]),
+        EqualizerPreset::Bass => Some([5.0, 5.0, 4.0, 2.5, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+        EqualizerPreset::Treble => Some([0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.5, 4.0, 5.0, 5.0]),
+        EqualizerPreset::Vocal => Some([-1.0, -0.5, 0.0, 1.0, 3.0, 3.5, 2.5, 1.0, 0.0, -1.0]),
+        EqualizerPreset::Custom => None,
+    }
+}
+
+/// Return the preset whose curve matches `bands` (within 1e-3 dB), or
+/// [`EqualizerPreset::Custom`] when the bands were edited by hand.
+pub fn detect_preset(bands: &[f32; 10]) -> EqualizerPreset {
+    for &preset in EqualizerPreset::ALL {
+        if let Some(curve) = preset_bands(preset) {
+            if curve
+                .iter()
+                .zip(bands.iter())
+                .all(|(a, b)| (a - b).abs() <= 1e-3)
+            {
+                return preset;
+            }
+        }
+    }
+    EqualizerPreset::Custom
+}
+
+/// Runtime equalizer snapshot shared by config, audio engine and settings UI.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EqualizerSettings {
+    pub enabled: bool,
+    pub preset: EqualizerPreset,
+    pub preamp_db: f32,
+    /// Band gains in dB, [`EQ_BANDS_HZ`] order.
+    pub bands_db: [f32; 10],
+}
+
+impl Default for EqualizerSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            preset: EqualizerPreset::Flat,
+            preamp_db: 0.0,
+            bands_db: [0.0; 10],
+        }
+    }
+}
+
+impl EqualizerSettings {
+    /// Build the runtime snapshot from a loaded configuration.
+    pub fn from_config(cfg: &Config) -> Self {
+        cfg.audio.equalizer()
+    }
+
+    /// True when the equalizer is switched off or effectively flat (preamp
+    /// 0 dB and all ten bands 0 dB): the audio path is bypassed and output
+    /// stays bit-identical to the input.
+    pub fn is_bypass(&self) -> bool {
+        !self.enabled || (self.preamp_db == 0.0 && self.bands_db.iter().all(|&g| g == 0.0))
+    }
+
+    /// Preset inferred from the current bands (`custom` when none matches).
+    pub fn detected_preset(&self) -> EqualizerPreset {
+        detect_preset(&self.bands_db)
+    }
+}
+
+string_enum!(
     /// Default library sort order (§7).
     LibrarySort {
         Album => "album",
@@ -145,14 +259,57 @@ string_enum!(
     }
 );
 
-string_enum!(
-    /// `[ui] animations`: master switch for motion (design §5.3).
-    AnimationMode {
-        Auto => "auto",
-        On => "on",
-        Off => "off",
+/// `[ui] animations`: three motion tiers (design §7.3).
+///
+/// Canonical values are `full` (default), `lite` and `off`. Legacy 0.0.2
+/// values `auto` and `on` parse to `Full`; `off` stays `Off`.
+/// `ui.reduce_motion` remains an alias for `off`; see
+/// [`UiConfig::effective_animations`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AnimationMode {
+    #[serde(rename = "full", alias = "auto", alias = "on")]
+    Full,
+    #[serde(rename = "lite")]
+    Lite,
+    #[serde(rename = "off")]
+    Off,
+}
+
+impl AnimationMode {
+    pub const ALL: &'static [Self] = &[Self::Full, Self::Lite, Self::Off];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Lite => "lite",
+            Self::Off => "off",
+        }
     }
-);
+
+    /// Parse `animations`; legacy `"auto"` / `"on"` map to [`Self::Full`].
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim() {
+            "full" | "auto" | "on" => Some(Self::Full),
+            "lite" => Some(Self::Lite),
+            "off" => Some(Self::Off),
+            _ => None,
+        }
+    }
+
+    pub fn allowed() -> String {
+        Self::ALL
+            .iter()
+            .map(|v| v.as_str())
+            .collect::<Vec<_>>()
+            .join(" | ")
+    }
+}
+
+impl fmt::Display for AnimationMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 string_enum!(
     /// `[ui] background`: background layer strategy (design §3.3).
@@ -171,6 +328,36 @@ string_enum!(
         Minimal => "minimal",
     }
 );
+
+string_enum!(
+    /// `[lyrics] font_size`: lyric size step (Small / Medium / Large).
+    ///
+    /// Terminals cannot scale glyph pixels, so the step widens the blank rows
+    /// kept after each lyric entry (see `gap_rows`): Small 0, Medium 1, Large 2.
+    LyricFontSize {
+        Small => "small",
+        Medium => "medium",
+        Large => "large",
+    }
+);
+
+impl Default for LyricFontSize {
+    fn default() -> Self {
+        Self::Medium
+    }
+}
+
+impl LyricFontSize {
+    /// Blank rows kept after every lyric entry: Small 0, Medium 1, Large 2.
+    /// The current entry's translation stays attached to its own row.
+    pub const fn gap_rows(self) -> u16 {
+        match self {
+            Self::Small => 0,
+            Self::Medium => 1,
+            Self::Large => 2,
+        }
+    }
+}
 
 string_enum!(
     /// `[ui] toast_position`.
@@ -216,12 +403,158 @@ string_enum!(
     }
 );
 
+/// `[graphics] spectrum_style`: eight spectrum renderers (design §6).
+///
+/// Legacy `"peaks"` (the 0.0.2 default) parses to [`Self::Caps`] for config
+/// compatibility. [`Self::Peaks`] remains as a source-compatible associated
+/// constant (not a separate variant) so older call sites keep compiling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SpectrumStyle {
+    #[serde(rename = "caps", alias = "peaks")]
+    Caps,
+    #[serde(rename = "bars")]
+    Bars,
+    #[serde(rename = "mirror")]
+    Mirror,
+    #[serde(rename = "dots")]
+    Dots,
+    #[serde(rename = "blocks")]
+    Blocks,
+    #[serde(rename = "wave")]
+    Wave,
+    #[serde(rename = "vector")]
+    Vector,
+    #[serde(rename = "rings")]
+    Rings,
+}
+
+impl SpectrumStyle {
+    pub const ALL: &'static [Self] = &[
+        Self::Caps,
+        Self::Bars,
+        Self::Mirror,
+        Self::Dots,
+        Self::Blocks,
+        Self::Wave,
+        Self::Vector,
+        Self::Rings,
+    ];
+
+    /// Source-compatible alias for the removed 0.0.2 `peaks` variant.
+    #[allow(non_upper_case_globals)]
+    pub const Peaks: Self = Self::Caps;
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Caps => "caps",
+            Self::Bars => "bars",
+            Self::Mirror => "mirror",
+            Self::Dots => "dots",
+            Self::Blocks => "blocks",
+            Self::Wave => "wave",
+            Self::Vector => "vector",
+            Self::Rings => "rings",
+        }
+    }
+
+    /// Parse a style name; legacy `"peaks"` maps to [`Self::Caps`].
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim() {
+            "caps" | "peaks" => Some(Self::Caps),
+            "bars" => Some(Self::Bars),
+            "mirror" => Some(Self::Mirror),
+            "dots" => Some(Self::Dots),
+            "blocks" => Some(Self::Blocks),
+            "wave" => Some(Self::Wave),
+            "vector" => Some(Self::Vector),
+            "rings" => Some(Self::Rings),
+            _ => None,
+        }
+    }
+
+    pub fn allowed() -> String {
+        Self::ALL
+            .iter()
+            .map(|v| v.as_str())
+            .collect::<Vec<_>>()
+            .join(" | ")
+    }
+}
+
+impl fmt::Display for SpectrumStyle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 string_enum!(
-    /// `[graphics] spectrum_style`.
-    SpectrumStyle {
-        Bars => "bars",
-        Peaks => "peaks",
-        Dots => "dots",
+    /// `[graphics] background_normal`: normal background preset (design §5.3).
+    BackgroundNormal {
+        Yun => "yun",
+        Shan => "shan",
+        Xing => "xing",
+        None => "none",
+    }
+);
+
+string_enum!(
+    /// `[graphics] background_stage`: stage background preset (design §5.3).
+    BackgroundStage {
+        Spot => "spot",
+        Aurora => "aurora",
+        Star => "star",
+        None => "none",
+    }
+);
+
+string_enum!(
+    /// `[providers.netease] quality`: five basic tiers plus special tiers.
+    NeteaseQuality {
+        Standard => "standard",
+        Higher => "higher",
+        Exhigh => "exhigh",
+        Lossless => "lossless",
+        Hires => "hires",
+        Jyeffect => "jyeffect",
+        Vivid => "vivid",
+        Sky => "sky",
+        Dolby => "dolby",
+        Jymaster => "jymaster",
+    }
+);
+
+impl NeteaseQuality {
+    /// Basic tiers always shown in the settings page.
+    pub const BASIC: &'static [Self] = &[
+        Self::Standard,
+        Self::Higher,
+        Self::Exhigh,
+        Self::Lossless,
+        Self::Hires,
+    ];
+
+    /// Special tiers offered dynamically by the provider.
+    pub const SPECIAL: &'static [Self] = &[
+        Self::Jyeffect,
+        Self::Vivid,
+        Self::Sky,
+        Self::Dolby,
+        Self::Jymaster,
+    ];
+
+    /// Default quality for v0.0.3 (design §3.8).
+    pub const DEFAULT: Self = Self::Hires;
+
+    pub fn is_special(self) -> bool {
+        Self::SPECIAL.contains(&self)
+    }
+}
+
+string_enum!(
+    /// `[providers.netease.download] transcode`: original or AAC 256k (P1 placeholder).
+    DownloadTranscode {
+        Original => "original",
+        Aac => "aac",
     }
 );
 
@@ -314,6 +647,10 @@ pub struct PlaybackConfig {
     pub history_limit: usize,
     pub gapless: bool,
     pub preload: bool,
+    /// Prefetch the next online track while the current one plays.
+    pub prefetch_next: bool,
+    /// Mix local and online tracks in one queue (false = local only).
+    pub mix_queue: bool,
     pub crossfade_ms: u32,
     pub replaygain: ReplayGain,
     pub replaygain_preamp_db: f32,
@@ -324,7 +661,7 @@ impl Default for PlaybackConfig {
     fn default() -> Self {
         Self {
             default_mode: Preset::Seq,
-            volume: 80,
+            volume: 70,
             volume_curve: VolumeCurve::Perceptual,
             volume_step: 5,
             seek_step_secs: 5,
@@ -335,6 +672,8 @@ impl Default for PlaybackConfig {
             history_limit: 100,
             gapless: true,
             preload: true,
+            prefetch_next: true,
+            mix_queue: true,
             crossfade_ms: 0,
             replaygain: ReplayGain::Off,
             replaygain_preamp_db: 0.0,
@@ -343,13 +682,22 @@ impl Default for PlaybackConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AudioConfig {
     pub device: String,
     pub sample_rate: SampleRate,
     pub resampler_quality: ResamplerQuality,
     pub output_buffer_ms: u32,
     pub decode_ahead_ms: u32,
+    /// `[audio] equalizer_enabled` (default false; settings page only).
+    pub equalizer_enabled: bool,
+    /// `[audio] equalizer_preset` (default `flat`; `custom` for hand-edited bands).
+    pub equalizer_preset: EqualizerPreset,
+    /// `[audio] equalizer_preamp_db` (-12.0..=12.0 dB, default 0.0).
+    pub equalizer_preamp_db: f32,
+    /// `[audio] equalizer_band_<hz>` gains in dB (-12.0..=12.0, default
+    /// 0.0), in [`EQ_BANDS_HZ`] order.
+    pub equalizer_bands_db: [f32; 10],
 }
 
 impl Default for AudioConfig {
@@ -360,6 +708,27 @@ impl Default for AudioConfig {
             resampler_quality: ResamplerQuality::High,
             output_buffer_ms: 150,
             decode_ahead_ms: 3000,
+            equalizer_enabled: false,
+            equalizer_preset: EqualizerPreset::Flat,
+            equalizer_preamp_db: 0.0,
+            equalizer_bands_db: [0.0; 10],
+        }
+    }
+}
+
+impl AudioConfig {
+    /// Copy of the 10 band gains in dB ([`EQ_BANDS_HZ`] order).
+    pub fn equalizer_bands(&self) -> [f32; 10] {
+        self.equalizer_bands_db
+    }
+
+    /// Runtime equalizer snapshot for this `[audio]` section.
+    pub fn equalizer(&self) -> EqualizerSettings {
+        EqualizerSettings {
+            enabled: self.equalizer_enabled,
+            preset: self.equalizer_preset,
+            preamp_db: self.equalizer_preamp_db,
+            bands_db: self.equalizer_bands_db,
         }
     }
 }
@@ -435,6 +804,7 @@ pub struct GraphicsConfig {
     pub cover_cache_mb: u16,
     pub kitty_transport: KittyTransport,
     pub spectrum: bool,
+    /// Number of spectrum bands (16..=64).
     pub spectrum_bands: u8,
     pub spectrum_fps: u8,
     pub spectrum_smoothing: f32,
@@ -442,10 +812,46 @@ pub struct GraphicsConfig {
     pub kitty_z: KittyZ,
     /// z value sent with the Kitty upload when negative z is enabled.
     pub kitty_z_index: i32,
-    /// Spectrum height in rows (1..=12).
+    /// Spectrum height in rows (4..=8).
     pub spectrum_rows: u8,
-    /// Spectrum shape.
+    /// Spectrum renderer (8 styles).
     pub spectrum_style: SpectrumStyle,
+    /// Draw peak caps (● / ○ / ▀ with decay).
+    pub spectrum_peaks: bool,
+    /// Mirror bars/caps/dots/blocks vertically.
+    pub spectrum_mirror: bool,
+    /// Normal background slot preset (yun | shan | xing | none).
+    pub background_normal: BackgroundNormal,
+    /// Stage background slot preset (spot | aurora | star | none).
+    pub background_stage: BackgroundStage,
+    /// Dimming percent baked into the normal background (0..=100, 5% steps in the UI).
+    pub background_dim_normal: u8,
+    /// Dimming percent baked into the stage background (0..=100, 5% steps in the UI).
+    pub background_dim_stage: u8,
+    /// Fit mode shared by both background slots.
+    pub background_fit: BackgroundFit,
+    /// Custom normal-slot background image file name inside `backgrounds/`
+    /// (empty = use the preset).
+    pub background_normal_image: String,
+    /// Custom stage-slot background image file name inside `backgrounds/`
+    /// (empty = use the preset).
+    pub background_stage_image: String,
+    /// Fit for the custom normal-slot image.
+    pub background_normal_fit: BackgroundFit,
+    /// Fit for the custom stage-slot image.
+    pub background_stage_fit: BackgroundFit,
+    /// Scale for the custom normal-slot image (0.1..=10.0).
+    pub background_normal_scale: f32,
+    /// Scale for the custom stage-slot image (0.1..=10.0).
+    pub background_stage_scale: f32,
+    /// Horizontal offset for the custom normal-slot image (-100.0..=100.0).
+    pub background_normal_x: f32,
+    /// Horizontal offset for the custom stage-slot image (-100.0..=100.0).
+    pub background_stage_x: f32,
+    /// Vertical offset for the custom normal-slot image (-100.0..=100.0).
+    pub background_normal_y: f32,
+    /// Vertical offset for the custom stage-slot image (-100.0..=100.0).
+    pub background_stage_y: f32,
 }
 
 impl GraphicsConfig {
@@ -454,6 +860,53 @@ impl GraphicsConfig {
     /// Inclusive range accepted for `kitty_z_index`.
     pub const KITTY_Z_INDEX_MIN: i32 = i32::MIN;
     pub const KITTY_Z_INDEX_MAX: i32 = 0;
+    /// Inclusive range accepted for `spectrum_bands`.
+    pub const SPECTRUM_BANDS_MIN: u8 = 16;
+    pub const SPECTRUM_BANDS_MAX: u8 = 64;
+    /// Inclusive range accepted for `spectrum_rows`.
+    pub const SPECTRUM_ROWS_MIN: u8 = 4;
+    pub const SPECTRUM_ROWS_MAX: u8 = 8;
+    /// Inclusive range accepted for the background dim percentages.
+    pub const BACKGROUND_DIM_MIN: u8 = 0;
+    pub const BACKGROUND_DIM_MAX: u8 = 100;
+    /// Inclusive range accepted for the custom background slot scales.
+    pub const BACKGROUND_SCALE_MIN: f32 = 0.1;
+    pub const BACKGROUND_SCALE_MAX: f32 = 10.0;
+    /// Inclusive range accepted for the custom background slot offsets.
+    pub const BACKGROUND_OFFSET_MIN: f32 = -100.0;
+    pub const BACKGROUND_OFFSET_MAX: f32 = 100.0;
+}
+
+/// Extensions accepted for custom background images (lower-case).
+pub const BACKGROUND_IMAGE_EXTENSIONS: [&str; 4] = ["png", "jpg", "jpeg", "webp"];
+
+/// Validate a custom background image file name (a plain file directly inside
+/// the config `backgrounds/` directory). An empty name means "use the slot
+/// preset" and is valid. Returns the reason when rejected.
+pub fn validate_background_image_name(name: &str) -> Result<(), &'static str> {
+    if name.is_empty() {
+        return Ok(());
+    }
+    if name.chars().count() > 120 {
+        return Err("file name is too long (max 120 characters)");
+    }
+    if name.contains('/') || name.contains('\\') {
+        return Err("file name must not contain path separators");
+    }
+    if name == "." || name == ".." || name.starts_with('.') {
+        return Err("file name must not be a hidden or relative path entry");
+    }
+    if name.chars().any(|c| c.is_control()) {
+        return Err("file name must not contain control characters");
+    }
+    let lower = name.to_ascii_lowercase();
+    let has_ext = BACKGROUND_IMAGE_EXTENSIONS
+        .iter()
+        .any(|ext| lower.len() > ext.len() + 1 && lower.ends_with(&format!(".{ext}")));
+    if !has_ext {
+        return Err("file name must end with .png, .jpg, .jpeg or .webp");
+    }
+    Ok(())
 }
 
 impl Default for GraphicsConfig {
@@ -470,13 +923,30 @@ impl Default for GraphicsConfig {
             cover_cache_mb: 96,
             kitty_transport: KittyTransport::Auto,
             spectrum: true,
-            spectrum_bands: 16,
+            spectrum_bands: 32,
             spectrum_fps: 30,
-            spectrum_smoothing: 0.6,
+            spectrum_smoothing: 0.5,
             kitty_z: KittyZ::Auto,
             kitty_z_index: Self::DEFAULT_KITTY_Z_INDEX,
-            spectrum_rows: 6,
-            spectrum_style: SpectrumStyle::Bars,
+            spectrum_rows: 7,
+            spectrum_style: SpectrumStyle::Caps,
+            spectrum_peaks: true,
+            spectrum_mirror: false,
+            background_normal: BackgroundNormal::Yun,
+            background_stage: BackgroundStage::Spot,
+            background_dim_normal: 35,
+            background_dim_stage: 50,
+            background_fit: BackgroundFit::Cover,
+            background_normal_image: String::new(),
+            background_stage_image: String::new(),
+            background_normal_fit: BackgroundFit::Cover,
+            background_stage_fit: BackgroundFit::Cover,
+            background_normal_scale: 1.0,
+            background_stage_scale: 1.0,
+            background_normal_x: 0.0,
+            background_stage_x: 0.0,
+            background_normal_y: 0.0,
+            background_stage_y: 0.0,
         }
     }
 }
@@ -486,6 +956,14 @@ pub struct LyricsConfig {
     pub enabled: bool,
     pub search_sidecar: bool,
     pub offset_ms: i32,
+    /// Word-by-word (karaoke) lyrics.
+    pub word_lyrics: bool,
+    /// Show translated lines.
+    pub translation: bool,
+    /// Frame-rate divisor for lyric redraws (1..=8).
+    pub lyric_frame_divisor: u8,
+    /// Lyric size step; rendered as extra spacing between entries.
+    pub font_size: LyricFontSize,
 }
 
 impl Default for LyricsConfig {
@@ -494,6 +972,10 @@ impl Default for LyricsConfig {
             enabled: true,
             search_sidecar: true,
             offset_ms: 0,
+            word_lyrics: true,
+            translation: true,
+            lyric_frame_divisor: 2,
+            font_size: LyricFontSize::Medium,
         }
     }
 }
@@ -580,7 +1062,7 @@ impl Default for UiConfig {
             progress_click_seek: true,
             scroll_lines: 3,
             icons: IconSet::Auto,
-            animations: AnimationMode::Auto,
+            animations: AnimationMode::Full,
             reduce_motion: false,
             max_fps: 30,
             led_breathing: false,
@@ -593,6 +1075,86 @@ impl Default for UiConfig {
             stage: StageTab::Cover,
             show_cover_frame: false,
             lyrics_follow: true,
+        }
+    }
+}
+
+impl UiConfig {
+    /// Effective motion tier after folding the `reduce_motion` alias.
+    ///
+    /// `reduce_motion = true` is equivalent to `animations = "off"`; it never
+    /// makes a config invalid or conflicts with `animations`.
+    pub fn effective_animations(&self) -> AnimationMode {
+        if self.reduce_motion {
+            AnimationMode::Off
+        } else {
+            self.animations
+        }
+    }
+}
+
+/// `[providers]`: online source configuration (design §3.8 / §12.1).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProvidersConfig {
+    pub netease: NeteaseConfig,
+}
+
+/// `[providers.netease]`: NetEase Cloud Music source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NeteaseConfig {
+    pub enabled: bool,
+    pub quality: NeteaseQuality,
+    pub cache: OnlineCacheConfig,
+    pub download: OnlineDownloadConfig,
+}
+
+impl Default for NeteaseConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            quality: NeteaseQuality::DEFAULT,
+            cache: OnlineCacheConfig::default(),
+            download: OnlineDownloadConfig::default(),
+        }
+    }
+}
+
+/// `[providers.netease.cache]`: online audio/cover/lyric cache limits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OnlineCacheConfig {
+    pub directory: String,
+    /// Cache size ceiling in MiB (64..=65536), default 2048 (2 GB).
+    pub max_size_mb: u32,
+    /// Maximum age of cache entries in days (1..=3650).
+    pub max_age_days: u32,
+    pub clean_on_startup: bool,
+}
+
+impl Default for OnlineCacheConfig {
+    fn default() -> Self {
+        Self {
+            directory: "~/Music/ymp/cache".to_string(),
+            max_size_mb: 2048,
+            max_age_days: 30,
+            clean_on_startup: true,
+        }
+    }
+}
+
+/// `[providers.netease.download]`: download destination and transcode option.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OnlineDownloadConfig {
+    pub directory: String,
+    pub transcode: DownloadTranscode,
+    pub add_to_library: bool,
+}
+
+impl Default for OnlineDownloadConfig {
+    fn default() -> Self {
+        Self {
+            directory: "~/Music/ymp/downloads".to_string(),
+            transcode: DownloadTranscode::Original,
+            add_to_library: false,
         }
     }
 }
@@ -614,6 +1176,7 @@ pub struct Config {
     pub session: SessionConfig,
     pub integration: IntegrationConfig,
     pub ui: UiConfig,
+    pub providers: ProvidersConfig,
     /// Overrides from `[keys]`; only actions present in the file are stored.
     /// Use [`Config::effective_keymap`] for defaults merged with overrides.
     pub keys: BTreeMap<String, Vec<String>>,
@@ -623,7 +1186,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             lang: Lang::Cn,
-            theme: "auto".to_string(),
+            theme: DEFAULT_THEME.to_string(),
             theme_auto_dark: "midnight".to_string(),
             theme_auto_light: "paper".to_string(),
             playback: PlaybackConfig::default(),
@@ -634,6 +1197,7 @@ impl Default for Config {
             session: SessionConfig::default(),
             integration: IntegrationConfig::default(),
             ui: UiConfig::default(),
+            providers: ProvidersConfig::default(),
             keys: BTreeMap::new(),
         }
     }
@@ -704,6 +1268,15 @@ pub const KEY_ACTIONS: &[&str] = &[
     "view_albums",
     "view_artists",
     "view_folders",
+    // Cloud II layers / stage toggles (v0.0.3).
+    "stage",
+    "source_switch",
+    "menu",
+    "downloads",
+    "lyrics_options",
+    "spectrum_style_next",
+    // Search page scope cycle (Tab is reserved for source switching).
+    "search_scope_next",
 ];
 
 /// Default key bindings (docs/ymp.md §4.7, draft but stable for M0).
@@ -713,9 +1286,9 @@ pub const DEFAULT_KEYS: &[(&str, &[&str])] = &[
     ("back", &["esc"]),
     ("help", &["?", "h"]),
     ("play_pause", &["space"]),
-    ("play_selected", &["enter", "l"]),
-    ("next", &["n", "tab"]),
-    ("prev", &["p", "shift+tab"]),
+    ("play_selected", &["enter"]),
+    ("next", &["n"]),
+    ("prev", &["p"]),
     ("seek_backward", &["left", ","]),
     ("seek_forward", &["right", "."]),
     ("seek_backward_long", &["shift+left"]),
@@ -725,7 +1298,7 @@ pub const DEFAULT_KEYS: &[(&str, &[&str])] = &[
     ("mute", &["0"]),
     ("move_down", &["j", "down"]),
     ("move_up", &["k", "up"]),
-    ("page_down", &["d", "pgdn"]),
+    ("page_down", &["pgdn"]),
     ("page_up", &["u", "pgup"]),
     ("home", &["g", "home"]),
     ("end", &["G", "end"]),
@@ -734,7 +1307,7 @@ pub const DEFAULT_KEYS: &[(&str, &[&str])] = &[
     ("mode_shuffle", &["3"]),
     ("mode_one", &["4"]),
     ("mode_all", &["5"]),
-    ("cycle_mode", &["m"]),
+    ("cycle_mode", &[]),
     ("cycle_repeat", &["r"]),
     ("cycle_view", &["s"]),
     ("cycle_sort", &["o"]),
@@ -758,13 +1331,20 @@ pub const DEFAULT_KEYS: &[(&str, &[&str])] = &[
     ("terminal_guide", &["ctrl+t"]),
     ("focus_cycle", &["w"]),
     ("focus_prev", &["ctrl+left"]),
-    ("stage_cycle", &["t"]),
+    ("stage_cycle", &[]),
     ("command_palette", &["ctrl+k"]),
     ("open_dir", &["ctrl+o"]),
     ("view_all", &["alt+1"]),
     ("view_albums", &["alt+2"]),
     ("view_artists", &["alt+3"]),
     ("view_folders", &["alt+4"]),
+    ("stage", &["ctrl+f"]),
+    ("source_switch", &["tab"]),
+    ("menu", &["m"]),
+    ("downloads", &["d"]),
+    ("lyrics_options", &["l"]),
+    ("spectrum_style_next", &["b"]),
+    ("search_scope_next", &["ctrl+b"]),
 ];
 
 fn default_keys_for(action: &str) -> &'static [&'static str] {
@@ -1328,6 +1908,8 @@ fn parse_playback(
             }
             "gapless" => out.gapless = r.as_bool(&key, span, item)?,
             "preload" => out.preload = r.as_bool(&key, span, item)?,
+            "prefetch_next" => out.prefetch_next = r.as_bool(&key, span, item)?,
+            "mix_queue" => out.mix_queue = r.as_bool(&key, span, item)?,
             "crossfade_ms" => {
                 out.crossfade_ms = r.as_i64_range(&key, span, item, 0..=15000)? as u32;
             }
@@ -1356,6 +1938,15 @@ fn parse_audio(
     for (name, item) in table.iter() {
         let span = span_of(table, name, item);
         let key = format!("audio.{name}");
+        if let Some(band) = EQ_BAND_KEYS.iter().position(|k| *k == name) {
+            out.equalizer_bands_db[band] = r.as_f64_range(
+                &key,
+                span,
+                item,
+                f64::from(EQ_GAIN_MIN_DB)..=f64::from(EQ_GAIN_MAX_DB),
+            )? as f32;
+            continue;
+        }
         match name {
             "device" => out.device = r.as_str(&key, span, item)?,
             "sample_rate" => out.sample_rate = parse_sample_rate(r, &key, span, item)?,
@@ -1373,6 +1964,24 @@ fn parse_audio(
             }
             "decode_ahead_ms" => {
                 out.decode_ahead_ms = r.as_i64_range(&key, span, item, 1000..=10000)? as u32;
+            }
+            "equalizer_enabled" => out.equalizer_enabled = r.as_bool(&key, span, item)?,
+            "equalizer_preset" => {
+                out.equalizer_preset = r.as_enum(
+                    &key,
+                    span,
+                    item,
+                    &EqualizerPreset::allowed(),
+                    EqualizerPreset::parse,
+                )?;
+            }
+            "equalizer_preamp_db" => {
+                out.equalizer_preamp_db = r.as_f64_range(
+                    &key,
+                    span,
+                    item,
+                    f64::from(EQ_GAIN_MIN_DB)..=f64::from(EQ_GAIN_MAX_DB),
+                )? as f32;
             }
             _ => r.warn(&key, span, "unknown key (ignored)"),
         }
@@ -1468,7 +2077,13 @@ fn parse_graphics(
             }
             "spectrum" => out.spectrum = r.as_bool(&key, span, item)?,
             "spectrum_bands" => {
-                out.spectrum_bands = r.as_i64_range(&key, span, item, 8..=64)? as u8;
+                out.spectrum_bands = r.as_i64_range(
+                    &key,
+                    span,
+                    item,
+                    GraphicsConfig::SPECTRUM_BANDS_MIN as i64
+                        ..=GraphicsConfig::SPECTRUM_BANDS_MAX as i64,
+                )? as u8;
             }
             "spectrum_fps" => {
                 out.spectrum_fps = r.as_i64_range(&key, span, item, 5..=60)? as u8;
@@ -1489,7 +2104,13 @@ fn parse_graphics(
                 )? as i32;
             }
             "spectrum_rows" => {
-                out.spectrum_rows = r.as_i64_range(&key, span, item, 1..=12)? as u8;
+                out.spectrum_rows = r.as_i64_range(
+                    &key,
+                    span,
+                    item,
+                    GraphicsConfig::SPECTRUM_ROWS_MIN as i64
+                        ..=GraphicsConfig::SPECTRUM_ROWS_MAX as i64,
+                )? as u8;
             }
             "spectrum_style" => {
                 out.spectrum_style = r.as_enum(
@@ -1499,6 +2120,133 @@ fn parse_graphics(
                     &SpectrumStyle::allowed(),
                     SpectrumStyle::parse,
                 )?;
+            }
+            "spectrum_peaks" => out.spectrum_peaks = r.as_bool(&key, span, item)?,
+            "spectrum_mirror" => out.spectrum_mirror = r.as_bool(&key, span, item)?,
+            "background_normal" => {
+                out.background_normal = r.as_enum(
+                    &key,
+                    span,
+                    item,
+                    &BackgroundNormal::allowed(),
+                    BackgroundNormal::parse,
+                )?;
+            }
+            "background_stage" => {
+                out.background_stage = r.as_enum(
+                    &key,
+                    span,
+                    item,
+                    &BackgroundStage::allowed(),
+                    BackgroundStage::parse,
+                )?;
+            }
+            "background_dim_normal" => {
+                out.background_dim_normal = r.as_i64_range(
+                    &key,
+                    span,
+                    item,
+                    GraphicsConfig::BACKGROUND_DIM_MIN as i64
+                        ..=GraphicsConfig::BACKGROUND_DIM_MAX as i64,
+                )? as u8;
+            }
+            "background_dim_stage" => {
+                out.background_dim_stage = r.as_i64_range(
+                    &key,
+                    span,
+                    item,
+                    GraphicsConfig::BACKGROUND_DIM_MIN as i64
+                        ..=GraphicsConfig::BACKGROUND_DIM_MAX as i64,
+                )? as u8;
+            }
+            "background_fit" => {
+                out.background_fit = r.as_enum(
+                    &key,
+                    span,
+                    item,
+                    &BackgroundFit::allowed(),
+                    BackgroundFit::parse,
+                )?;
+            }
+            "background_normal_image" => {
+                let raw = r.as_str(&key, span.clone(), item)?;
+                validate_background_image_name(&raw).map_err(|reason| {
+                    r.err(&key, span, format!("invalid background image name {raw:?}: {reason}"))
+                })?;
+                out.background_normal_image = raw;
+            }
+            "background_stage_image" => {
+                let raw = r.as_str(&key, span.clone(), item)?;
+                validate_background_image_name(&raw).map_err(|reason| {
+                    r.err(&key, span, format!("invalid background image name {raw:?}: {reason}"))
+                })?;
+                out.background_stage_image = raw;
+            }
+            "background_normal_fit" => {
+                out.background_normal_fit = r.as_enum(
+                    &key,
+                    span,
+                    item,
+                    &BackgroundFit::allowed(),
+                    BackgroundFit::parse,
+                )?;
+            }
+            "background_stage_fit" => {
+                out.background_stage_fit = r.as_enum(
+                    &key,
+                    span,
+                    item,
+                    &BackgroundFit::allowed(),
+                    BackgroundFit::parse,
+                )?;
+            }
+            "background_normal_scale" => {
+                out.background_normal_scale = r.as_f64_range(
+                    &key,
+                    span,
+                    item,
+                    0.1_f64..=10.0_f64,
+                )? as f32;
+            }
+            "background_stage_scale" => {
+                out.background_stage_scale = r.as_f64_range(
+                    &key,
+                    span,
+                    item,
+                    0.1_f64..=10.0_f64,
+                )? as f32;
+            }
+            "background_normal_x" => {
+                out.background_normal_x = r.as_f64_range(
+                    &key,
+                    span,
+                    item,
+                    -100.0_f64..=100.0_f64,
+                )? as f32;
+            }
+            "background_stage_x" => {
+                out.background_stage_x = r.as_f64_range(
+                    &key,
+                    span,
+                    item,
+                    -100.0_f64..=100.0_f64,
+                )? as f32;
+            }
+            "background_normal_y" => {
+                out.background_normal_y = r.as_f64_range(
+                    &key,
+                    span,
+                    item,
+                    -100.0_f64..=100.0_f64,
+                )? as f32;
+            }
+            "background_stage_y" => {
+                out.background_stage_y = r.as_f64_range(
+                    &key,
+                    span,
+                    item,
+                    -100.0_f64..=100.0_f64,
+                )? as f32;
             }
             _ => r.warn(&key, span, "unknown key (ignored)"),
         }
@@ -1519,6 +2267,15 @@ fn parse_lyrics(
             "search_sidecar" => out.search_sidecar = r.as_bool(&key, span, item)?,
             "offset_ms" => {
                 out.offset_ms = r.as_i64_range(&key, span, item, -5000..=5000)? as i32;
+            }
+            "word_lyrics" => out.word_lyrics = r.as_bool(&key, span, item)?,
+            "translation" => out.translation = r.as_bool(&key, span, item)?,
+            "lyric_frame_divisor" => {
+                out.lyric_frame_divisor = r.as_i64_range(&key, span, item, 1..=8)? as u8;
+            }
+            "font_size" => {
+                out.font_size =
+                    r.as_enum(&key, span, item, &LyricFontSize::allowed(), LyricFontSize::parse)?;
             }
             _ => r.warn(&key, span, "unknown key (ignored)"),
         }
@@ -1561,6 +2318,102 @@ fn parse_integration(
             "now_playing" => out.now_playing = r.as_bool(&key, span, item)?,
             "media_keys" => out.media_keys = r.as_bool(&key, span, item)?,
             "notifications" => out.notifications = r.as_bool(&key, span, item)?,
+            _ => r.warn(&key, span, "unknown key (ignored)"),
+        }
+    }
+    Ok(())
+}
+
+fn parse_providers(
+    r: &mut Reader<'_>,
+    table: &dyn TableLike,
+    out: &mut ProvidersConfig,
+) -> Result<(), ConfigError> {
+    for (name, item) in table.iter() {
+        let span = span_of(table, name, item);
+        let key = format!("providers.{name}");
+        match name {
+            "netease" => {
+                let sub = expect_table(r, &key, span, item)?;
+                parse_netease(r, sub, &mut out.netease)?;
+            }
+            _ => r.warn(&key, span, "unknown key (ignored)"),
+        }
+    }
+    Ok(())
+}
+
+fn parse_netease(
+    r: &mut Reader<'_>,
+    table: &dyn TableLike,
+    out: &mut NeteaseConfig,
+) -> Result<(), ConfigError> {
+    for (name, item) in table.iter() {
+        let span = span_of(table, name, item);
+        let key = format!("providers.netease.{name}");
+        match name {
+            "enabled" => out.enabled = r.as_bool(&key, span, item)?,
+            "quality" => {
+                out.quality =
+                    r.as_enum(&key, span, item, &NeteaseQuality::allowed(), NeteaseQuality::parse)?;
+            }
+            "cache" => {
+                let sub = expect_table(r, &key, span, item)?;
+                parse_netease_cache(r, sub, &mut out.cache)?;
+            }
+            "download" => {
+                let sub = expect_table(r, &key, span, item)?;
+                parse_netease_download(r, sub, &mut out.download)?;
+            }
+            _ => r.warn(&key, span, "unknown key (ignored)"),
+        }
+    }
+    Ok(())
+}
+
+fn parse_netease_cache(
+    r: &mut Reader<'_>,
+    table: &dyn TableLike,
+    out: &mut OnlineCacheConfig,
+) -> Result<(), ConfigError> {
+    for (name, item) in table.iter() {
+        let span = span_of(table, name, item);
+        let key = format!("providers.netease.cache.{name}");
+        match name {
+            "directory" => out.directory = r.as_str(&key, span, item)?,
+            "max_size_mb" => {
+                out.max_size_mb = r.as_i64_range(&key, span, item, 64..=65536)? as u32;
+            }
+            "max_age_days" => {
+                out.max_age_days = r.as_i64_range(&key, span, item, 1..=3650)? as u32;
+            }
+            "clean_on_startup" => out.clean_on_startup = r.as_bool(&key, span, item)?,
+            _ => r.warn(&key, span, "unknown key (ignored)"),
+        }
+    }
+    Ok(())
+}
+
+fn parse_netease_download(
+    r: &mut Reader<'_>,
+    table: &dyn TableLike,
+    out: &mut OnlineDownloadConfig,
+) -> Result<(), ConfigError> {
+    for (name, item) in table.iter() {
+        let span = span_of(table, name, item);
+        let key = format!("providers.netease.download.{name}");
+        match name {
+            "directory" => out.directory = r.as_str(&key, span, item)?,
+            "transcode" => {
+                out.transcode = r.as_enum(
+                    &key,
+                    span,
+                    item,
+                    &DownloadTranscode::allowed(),
+                    DownloadTranscode::parse,
+                )?;
+            }
+            "add_to_library" => out.add_to_library = r.as_bool(&key, span, item)?,
             _ => r.warn(&key, span, "unknown key (ignored)"),
         }
     }
@@ -1859,6 +2712,10 @@ pub fn parse_str(text: &str, file: &str) -> Result<ParsedConfig, ConfigError> {
             "ui" => {
                 let table = expect_table(&reader, "ui", span, item)?;
                 parse_ui(&mut reader, table, &mut config.ui)?;
+            }
+            "providers" => {
+                let table = expect_table(&reader, "providers", span, item)?;
+                parse_providers(&mut reader, table, &mut config.providers)?;
             }
             "keys" => {
                 let mut key_lines = BTreeMap::new();
@@ -2516,6 +3373,629 @@ fn update_graphics_kitty_z_in_toml(old: &str, value: KittyZ) -> Result<Option<St
     Ok(Some(doc.to_string()))
 }
 
+// ---------------------------------------------------------------------------
+// Generic comment-preserving write-back (v0.0.3 settings page)
+// ---------------------------------------------------------------------------
+
+/// Typed value written back into `config.toml` by [`write_setting_to_file`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum SettingValue {
+    Bool(bool),
+    Integer(i64),
+    Float(f64),
+    String(String),
+}
+
+impl SettingValue {
+    fn to_toml_value(&self) -> Value {
+        match self {
+            Self::Bool(v) => Value::from(*v),
+            Self::Integer(v) => Value::from(*v),
+            Self::Float(v) => Value::from(*v),
+            Self::String(v) => Value::from(v.clone()),
+        }
+    }
+
+    /// TOML spelling used for appended tables and validation probes.
+    fn render(&self) -> String {
+        self.to_toml_value().to_string()
+    }
+}
+
+impl From<bool> for SettingValue {
+    fn from(v: bool) -> Self {
+        Self::Bool(v)
+    }
+}
+
+impl From<f64> for SettingValue {
+    fn from(v: f64) -> Self {
+        Self::Float(v)
+    }
+}
+
+impl From<f32> for SettingValue {
+    fn from(v: f32) -> Self {
+        // Keep the short decimal spelling of f32 values (0.2, not
+        // 0.20000000298023224) now that the value is stored as f64.
+        Self::Float(format!("{v}").parse::<f64>().unwrap_or(v as f64))
+    }
+}
+
+impl From<&str> for SettingValue {
+    fn from(v: &str) -> Self {
+        Self::String(v.to_string())
+    }
+}
+
+impl From<String> for SettingValue {
+    fn from(v: String) -> Self {
+        Self::String(v)
+    }
+}
+
+macro_rules! setting_value_from_int {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl From<$ty> for SettingValue {
+                fn from(v: $ty) -> Self {
+                    Self::Integer(v as i64)
+                }
+            }
+        )+
+    };
+}
+
+setting_value_from_int!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize);
+
+/// Split `section.sub.key` into table segments and the leaf key.
+fn split_setting_path(key_path: &str) -> Result<(Vec<String>, String), String> {
+    let segments: Vec<&str> = key_path.split('.').collect();
+    for segment in &segments {
+        if segment.is_empty()
+            || !segment
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            return Err(format!("invalid setting key {key_path:?}"));
+        }
+    }
+    let leaf = segments
+        .last()
+        .map(|s| (*s).to_string())
+        .unwrap_or_default();
+    let table = segments[..segments.len() - 1]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    Ok((table, leaf))
+}
+
+/// Validate a write through the same parser used for the config file, so
+/// write-back can never store an unknown key or an out-of-range / wrong-type
+/// value.
+fn validate_setting_path(key_path: &str, value: &SettingValue) -> Result<(), String> {
+    let (table, leaf) = split_setting_path(key_path)?;
+    let rendered = value.render();
+    let probe = if table.is_empty() {
+        format!("{leaf} = {rendered}\n")
+    } else {
+        format!("[{}]\n{leaf} = {rendered}\n", table.join("."))
+    };
+    match parse_str(&probe, "<write-back>") {
+        Ok(parsed) => {
+            if let Some(warning) = parsed.warnings.first() {
+                return Err(format!("unknown setting key {key_path:?} ({})", warning.key));
+            }
+            Ok(())
+        }
+        Err(err) => Err(format!("{key_path}: {}", err.message)),
+    }
+}
+
+fn setting_matches(item: &Item, value: &SettingValue) -> bool {
+    match value {
+        SettingValue::Bool(v) => item.as_bool() == Some(*v),
+        SettingValue::Integer(v) => item.as_integer() == Some(*v),
+        SettingValue::Float(v) => item.as_float() == Some(*v),
+        SettingValue::String(v) => item.as_str() == Some(v.as_str()),
+    }
+}
+
+fn append_table_setting(old: &str, table: &str, leaf: &str, rendered: &str) -> String {
+    let mut out = String::with_capacity(old.len() + table.len() + leaf.len() + rendered.len() + 16);
+    out.push_str(old);
+    if !out.is_empty() {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push('\n');
+    }
+    out.push('[');
+    out.push_str(table);
+    out.push_str("]\n");
+    out.push_str(leaf);
+    out.push_str(" = ");
+    out.push_str(rendered);
+    out.push('\n');
+    out
+}
+
+/// Rewrite one setting inside an existing document, preserving comments,
+/// formatting and the order of all other keys. Returns the new document text.
+fn update_setting_in_toml(
+    old: &str,
+    table_path: &[String],
+    leaf: &str,
+    value: &SettingValue,
+) -> Result<String, String> {
+    let mut doc: DocumentMut = old
+        .parse()
+        .map_err(|e: toml_edit::TomlError| format!("existing config is not valid TOML: {}", e.message()))?;
+    let new_value = value.to_toml_value();
+
+    if table_path.is_empty() {
+        let root = doc.as_table_mut();
+        if let Some(existing) = root.get_mut(leaf) {
+            if setting_matches(existing, value) {
+                return Ok(old.to_string());
+            }
+            let decor = existing
+                .as_value()
+                .map(|v| v.decor().clone())
+                .ok_or_else(|| format!("existing config has a non-value key {leaf:?}"))?;
+            let mut replacement = new_value;
+            *replacement.decor_mut() = decor;
+            *existing = Item::Value(replacement);
+            return Ok(doc.to_string());
+        }
+        // No top-level key yet: insert after leading comments, before tables.
+        return Ok(insert_top_level_key(old, leaf, &value.render()));
+    }
+
+    // Walk existing intermediate tables without mutating anything first.
+    let mut missing_table = false;
+    {
+        let mut current: &toml_edit::Table = doc.as_table();
+        for (index, segment) in table_path.iter().enumerate() {
+            match current.get(segment) {
+                Some(Item::Table(next)) => current = next,
+                Some(_) => {
+                    return Err(format!(
+                        "existing config has a non-table [{}]",
+                        table_path[..=index].join(".")
+                    ));
+                }
+                None => {
+                    missing_table = true;
+                    break;
+                }
+            }
+        }
+    }
+    if missing_table {
+        // Append the missing table verbatim after the existing text so every
+        // existing byte (comments, ordering, blank lines) stays intact.
+        return Ok(append_table_setting(
+            old,
+            &table_path.join("."),
+            leaf,
+            &value.render(),
+        ));
+    }
+
+    let mut current: &mut toml_edit::Table = doc.as_table_mut();
+    for segment in table_path {
+        current = current
+            .get_mut(segment)
+            .and_then(|item| item.as_table_mut())
+            .ok_or_else(|| format!("existing config has a non-table [{}]", table_path.join(".")))?;
+    }
+    if let Some(existing) = current.get_mut(leaf) {
+        if setting_matches(existing, value) {
+            return Ok(old.to_string());
+        }
+        let decor = existing
+            .as_value()
+            .map(|v| v.decor().clone())
+            .ok_or_else(|| format!("existing config has a non-value key {leaf:?}"))?;
+        let mut replacement = new_value;
+        *replacement.decor_mut() = decor;
+        *existing = Item::Value(replacement);
+    } else {
+        // An implicit table (created only as a parent of some other header)
+        // needs an explicit header once it owns a key.
+        current.set_implicit(false);
+        current.insert(leaf, Item::Value(new_value));
+    }
+    Ok(doc.to_string())
+}
+
+fn write_setting_raw_to_file(
+    path: &Path,
+    key_path: &str,
+    value: &SettingValue,
+) -> std::io::Result<PathBuf> {
+    let (table_path, leaf) = split_setting_path(key_path)
+        .map_err(|msg| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))?;
+    let rendered = value.render();
+    let content = match std::fs::read_to_string(path) {
+        Ok(old) => {
+            let updated = update_setting_in_toml(&old, &table_path, &leaf, value)
+                .map_err(|msg| std::io::Error::new(std::io::ErrorKind::InvalidData, msg))?;
+            if updated == old {
+                // Value already present: leave the file byte-for-byte untouched.
+                return Ok(path.to_path_buf());
+            }
+            updated
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if table_path.is_empty() {
+                format!("# ymp preferences\n{leaf} = {rendered}\n")
+            } else {
+                format!(
+                    "# ymp preferences\n\n[{}]\n{leaf} = {rendered}\n",
+                    table_path.join(".")
+                )
+            }
+        }
+        Err(e) => return Err(e),
+    };
+    write_atomic(path, content.as_bytes())?;
+    Ok(path.to_path_buf())
+}
+
+/// Write one setting identified by its dotted key path (for example
+/// `"graphics.spectrum_style"`, `"ui.mouse"` or
+/// `"providers.netease.cache.max_size_mb"`) into `config.toml`.
+///
+/// - Preserves comments, other keys, ordering and inline comments.
+/// - Inserts missing leaf keys in place; appends missing tables at the end
+///   without touching existing bytes; creates the file when missing.
+/// - Validates the key and value against the config schema (unknown keys and
+///   wrong types / out-of-range values fail with [`std::io::ErrorKind::InvalidInput`]).
+/// - Atomic write; when the value is already present the file is not touched.
+pub fn write_setting_to_file(
+    path: &Path,
+    key_path: &str,
+    value: impl Into<SettingValue>,
+) -> std::io::Result<PathBuf> {
+    let value = value.into();
+    validate_setting_path(key_path, &value)
+        .map_err(|msg| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))?;
+    write_setting_raw_to_file(path, key_path, &value)
+}
+
+/// Path-based variant of [`write_setting_to_file`].
+pub fn write_setting_to_paths(
+    paths: &Paths,
+    key_path: &str,
+    value: impl Into<SettingValue>,
+) -> std::io::Result<PathBuf> {
+    write_setting_to_file(&paths.config_toml, key_path, value)
+}
+
+/// Environment-based variant of [`write_setting_to_file`].
+pub fn write_setting(key_path: &str, value: impl Into<SettingValue>) -> std::io::Result<PathBuf> {
+    let paths = Paths::from_env().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "no HOME or XDG_CONFIG_HOME",
+        )
+    })?;
+    write_setting_to_paths(&paths, key_path, value)
+}
+
+// --- Typed wrappers (settings page) ---------------------------------------
+
+/// `[ui] animations` (full | lite | off).
+pub fn write_animations_to_paths(paths: &Paths, mode: AnimationMode) -> std::io::Result<PathBuf> {
+    write_setting_to_paths(paths, "ui.animations", mode.as_str())
+}
+
+/// `[ui] progress_style`.
+pub fn write_progress_style_to_paths(paths: &Paths, style: ProgressStyle) -> std::io::Result<PathBuf> {
+    write_setting_to_paths(paths, "ui.progress_style", style.as_str())
+}
+
+/// `[ui] time_format`.
+pub fn write_time_format_to_paths(paths: &Paths, format: TimeFormat) -> std::io::Result<PathBuf> {
+    write_setting_to_paths(paths, "ui.time_format", format.as_str())
+}
+
+/// `[graphics] background_normal`.
+pub fn write_background_normal_to_paths(
+    paths: &Paths,
+    preset: BackgroundNormal,
+) -> std::io::Result<PathBuf> {
+    write_setting_to_paths(paths, "graphics.background_normal", preset.as_str())
+}
+
+/// `[graphics] background_stage`.
+pub fn write_background_stage_to_paths(
+    paths: &Paths,
+    preset: BackgroundStage,
+) -> std::io::Result<PathBuf> {
+    write_setting_to_paths(paths, "graphics.background_stage", preset.as_str())
+}
+
+/// `[graphics] background_dim_normal` (0..=100).
+pub fn write_background_dim_normal_to_paths(paths: &Paths, dim: u8) -> std::io::Result<PathBuf> {
+    write_setting_to_paths(paths, "graphics.background_dim_normal", dim)
+}
+
+/// `[graphics] background_dim_stage` (0..=100).
+pub fn write_background_dim_stage_to_paths(paths: &Paths, dim: u8) -> std::io::Result<PathBuf> {
+    write_setting_to_paths(paths, "graphics.background_dim_stage", dim)
+}
+
+/// `[graphics] background_fit`.
+pub fn write_background_fit_to_paths(paths: &Paths, fit: BackgroundFit) -> std::io::Result<PathBuf> {
+    write_setting_to_paths(paths, "graphics.background_fit", fit.as_str())
+}
+
+/// `[graphics] background_normal_image` (file name inside `backgrounds/`;
+/// empty string = use the preset).
+pub fn write_background_normal_image_to_paths(
+    paths: &Paths,
+    image: &str,
+) -> std::io::Result<PathBuf> {
+    write_setting_to_paths(paths, "graphics.background_normal_image", image)
+}
+
+/// `[graphics] background_stage_image` (file name inside `backgrounds/`;
+/// empty string = use the preset).
+pub fn write_background_stage_image_to_paths(
+    paths: &Paths,
+    image: &str,
+) -> std::io::Result<PathBuf> {
+    write_setting_to_paths(paths, "graphics.background_stage_image", image)
+}
+
+/// `[graphics] spectrum_style` (8 styles).
+pub fn write_spectrum_style_to_paths(
+    paths: &Paths,
+    style: SpectrumStyle,
+) -> std::io::Result<PathBuf> {
+    write_setting_to_paths(paths, "graphics.spectrum_style", style.as_str())
+}
+
+/// `[graphics] spectrum_bands` (16..=64).
+pub fn write_spectrum_bands_to_paths(paths: &Paths, bands: u8) -> std::io::Result<PathBuf> {
+    write_setting_to_paths(paths, "graphics.spectrum_bands", bands)
+}
+
+/// `[graphics] spectrum_rows` (4..=8).
+pub fn write_spectrum_rows_to_paths(paths: &Paths, rows: u8) -> std::io::Result<PathBuf> {
+    write_setting_to_paths(paths, "graphics.spectrum_rows", rows)
+}
+
+/// `[graphics] spectrum_smoothing` (0.0..=0.95).
+pub fn write_spectrum_smoothing_to_paths(paths: &Paths, smoothing: f32) -> std::io::Result<PathBuf> {
+    write_setting_to_paths(paths, "graphics.spectrum_smoothing", smoothing)
+}
+
+/// `[graphics] spectrum_fps` (5..=60).
+pub fn write_spectrum_fps_to_paths(paths: &Paths, fps: u8) -> std::io::Result<PathBuf> {
+    write_setting_to_paths(paths, "graphics.spectrum_fps", fps)
+}
+
+/// `[graphics] spectrum_peaks`.
+pub fn write_spectrum_peaks_to_paths(paths: &Paths, peaks: bool) -> std::io::Result<PathBuf> {
+    write_setting_to_paths(paths, "graphics.spectrum_peaks", peaks)
+}
+
+/// `[graphics] spectrum_mirror`.
+pub fn write_spectrum_mirror_to_paths(paths: &Paths, mirror: bool) -> std::io::Result<PathBuf> {
+    write_setting_to_paths(paths, "graphics.spectrum_mirror", mirror)
+}
+
+/// `[graphics] spectrum` (master enable).
+pub fn write_spectrum_enabled_to_paths(paths: &Paths, enabled: bool) -> std::io::Result<PathBuf> {
+    write_setting_to_paths(paths, "graphics.spectrum", enabled)
+}
+
+/// `[lyrics] offset_ms` (-5000..=5000).
+pub fn write_lyrics_offset_to_paths(paths: &Paths, offset_ms: i32) -> std::io::Result<PathBuf> {
+    write_setting_to_paths(paths, "lyrics.offset_ms", offset_ms)
+}
+
+/// `[lyrics] lyric_frame_divisor` (1..=8).
+pub fn write_lyric_frame_divisor_to_paths(paths: &Paths, divisor: u8) -> std::io::Result<PathBuf> {
+    write_setting_to_paths(paths, "lyrics.lyric_frame_divisor", divisor)
+}
+
+/// `[lyrics] font_size` (small | medium | large).
+pub fn write_lyrics_font_size_to_paths(
+    paths: &Paths,
+    size: LyricFontSize,
+) -> std::io::Result<PathBuf> {
+    write_setting_to_paths(paths, "lyrics.font_size", size.as_str())
+}
+
+/// `[providers.netease] enabled`.
+pub fn write_netease_enabled_to_paths(paths: &Paths, enabled: bool) -> std::io::Result<PathBuf> {
+    write_setting_to_paths(paths, "providers.netease.enabled", enabled)
+}
+
+/// `[providers.netease] quality`.
+pub fn write_netease_quality_to_paths(
+    paths: &Paths,
+    quality: NeteaseQuality,
+) -> std::io::Result<PathBuf> {
+    write_setting_to_paths(paths, "providers.netease.quality", quality.as_str())
+}
+
+/// `[providers.netease.cache] directory`.
+pub fn write_netease_cache_dir_to_paths(paths: &Paths, directory: &str) -> std::io::Result<PathBuf> {
+    write_setting_to_paths(paths, "providers.netease.cache.directory", directory)
+}
+
+/// `[providers.netease.cache] max_size_mb` (64..=65536).
+pub fn write_netease_cache_max_size_mb_to_paths(
+    paths: &Paths,
+    max_size_mb: u32,
+) -> std::io::Result<PathBuf> {
+    write_setting_to_paths(paths, "providers.netease.cache.max_size_mb", max_size_mb)
+}
+
+/// `[providers.netease.cache] max_age_days` (1..=3650).
+pub fn write_netease_cache_max_age_days_to_paths(
+    paths: &Paths,
+    max_age_days: u32,
+) -> std::io::Result<PathBuf> {
+    write_setting_to_paths(paths, "providers.netease.cache.max_age_days", max_age_days)
+}
+
+/// `[providers.netease.cache] clean_on_startup`.
+pub fn write_netease_cache_clean_on_startup_to_paths(
+    paths: &Paths,
+    clean_on_startup: bool,
+) -> std::io::Result<PathBuf> {
+    write_setting_to_paths(
+        paths,
+        "providers.netease.cache.clean_on_startup",
+        clean_on_startup,
+    )
+}
+
+/// `[providers.netease.download] directory`.
+pub fn write_netease_download_dir_to_paths(
+    paths: &Paths,
+    directory: &str,
+) -> std::io::Result<PathBuf> {
+    write_setting_to_paths(paths, "providers.netease.download.directory", directory)
+}
+
+/// `[providers.netease.download] transcode`.
+pub fn write_netease_download_transcode_to_paths(
+    paths: &Paths,
+    transcode: DownloadTranscode,
+) -> std::io::Result<PathBuf> {
+    write_setting_to_paths(
+        paths,
+        "providers.netease.download.transcode",
+        transcode.as_str(),
+    )
+}
+
+/// `[providers.netease.download] add_to_library`.
+pub fn write_netease_download_add_to_library_to_paths(
+    paths: &Paths,
+    add_to_library: bool,
+) -> std::io::Result<PathBuf> {
+    write_setting_to_paths(
+        paths,
+        "providers.netease.download.add_to_library",
+        add_to_library,
+    )
+}
+
+/// `[playback] default_mode`.
+pub fn write_playback_default_mode_to_paths(paths: &Paths, mode: Preset) -> std::io::Result<PathBuf> {
+    write_setting_to_paths(paths, "playback.default_mode", mode.as_str())
+}
+
+/// `[playback] volume` (0..=100).
+pub fn write_playback_volume_to_paths(paths: &Paths, volume: u8) -> std::io::Result<PathBuf> {
+    write_setting_to_paths(paths, "playback.volume", volume)
+}
+
+/// `[playback] gapless`.
+pub fn write_playback_gapless_to_paths(paths: &Paths, gapless: bool) -> std::io::Result<PathBuf> {
+    write_setting_to_paths(paths, "playback.gapless", gapless)
+}
+
+/// `[playback] preload`.
+pub fn write_playback_preload_to_paths(paths: &Paths, preload: bool) -> std::io::Result<PathBuf> {
+    write_setting_to_paths(paths, "playback.preload", preload)
+}
+
+/// `[playback] prefetch_next`.
+pub fn write_playback_prefetch_next_to_paths(
+    paths: &Paths,
+    prefetch_next: bool,
+) -> std::io::Result<PathBuf> {
+    write_setting_to_paths(paths, "playback.prefetch_next", prefetch_next)
+}
+
+/// `[playback] mix_queue`.
+pub fn write_playback_mix_queue_to_paths(
+    paths: &Paths,
+    mix_queue: bool,
+) -> std::io::Result<PathBuf> {
+    write_setting_to_paths(paths, "playback.mix_queue", mix_queue)
+}
+
+/// `[playback] replaygain`.
+pub fn write_playback_replaygain_to_paths(
+    paths: &Paths,
+    mode: ReplayGain,
+) -> std::io::Result<PathBuf> {
+    write_setting_to_paths(paths, "playback.replaygain", mode.as_str())
+}
+
+/// `[playback] resume`.
+pub fn write_playback_resume_to_paths(paths: &Paths, resume: bool) -> std::io::Result<PathBuf> {
+    write_setting_to_paths(paths, "playback.resume", resume)
+}
+
+/// `[audio] equalizer_enabled` (default false; settings page only).
+pub fn write_equalizer_enabled_to_paths(paths: &Paths, enabled: bool) -> std::io::Result<PathBuf> {
+    write_setting_to_paths(paths, "audio.equalizer_enabled", enabled)
+}
+
+/// `[audio] equalizer_preset` (`flat | pop | rock | jazz | classical | bass |
+/// treble | vocal | custom`).
+pub fn write_equalizer_preset_to_paths(
+    paths: &Paths,
+    preset: EqualizerPreset,
+) -> std::io::Result<PathBuf> {
+    write_setting_to_paths(paths, "audio.equalizer_preset", preset.as_str())
+}
+
+/// `[audio] equalizer_preamp_db` (-12.0..=12.0 dB).
+pub fn write_equalizer_preamp_db_to_paths(paths: &Paths, db: f32) -> std::io::Result<PathBuf> {
+    write_setting_to_paths(paths, "audio.equalizer_preamp_db", db)
+}
+
+/// `[audio] equalizer_band_<hz>` for one band index `0..10`
+/// ([`EQ_BANDS_HZ`] order).
+pub fn write_equalizer_band_to_paths(
+    paths: &Paths,
+    band: usize,
+    db: f32,
+) -> std::io::Result<PathBuf> {
+    let leaf = EQ_BAND_KEYS.get(band).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid equalizer band index {band} (allowed 0..=9)"),
+        )
+    })?;
+    write_setting_to_paths(paths, &format!("audio.{leaf}"), db)
+}
+
+/// Write all 10 `[audio] equalizer_band_<hz>` gains in one call. Every band
+/// is validated before anything is written, so an invalid value leaves the
+/// file untouched.
+pub fn write_equalizer_bands_to_paths(
+    paths: &Paths,
+    bands: &[f32; 10],
+) -> std::io::Result<PathBuf> {
+    let mut keys = Vec::with_capacity(EQ_BAND_KEYS.len());
+    for (band, &db) in bands.iter().enumerate() {
+        let key = format!("audio.{}", EQ_BAND_KEYS[band]);
+        validate_setting_path(&key, &SettingValue::from(db))
+            .map_err(|msg| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))?;
+        keys.push((key, db));
+    }
+    let mut last = paths.config_toml.clone();
+    for (key, db) in keys {
+        last = write_setting_to_paths(paths, &key, db)?;
+    }
+    Ok(last)
+}
+
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -2551,13 +4031,13 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// (matches docs/ymp.md §8.2).
 pub const DEFAULT_CONFIG_TOML: &str = r#"# ~/.config/ym/ymp/config.toml
 lang = "cn"                       # cn | en；ymp --lang 会写回此字段
-theme = "auto"                    # auto 跟随终端深浅色；或 themes/ 下的主题名
+theme = "paper"                   # paper 默认暖纸；auto 跟随终端深浅色；或 midnight / glass / amber 与 themes/ 下主题名
 theme_auto_dark = "midnight"     # theme = "auto" 且终端为深色时使用的主题名
 theme_auto_light = "paper"       # theme = "auto" 且终端为浅色时使用的主题名
 
 [playback]
 default_mode = "seq"              # seq | rev | shuffle | one | all
-volume = 80                       # 0..100；会话中调整写回会话快照，不改文件
+volume = 70                       # 0..100；会话中调整写回会话快照，不改文件
 volume_curve = "perceptual"       # linear | perceptual
 volume_step = 5                   # 1..25
 seek_step_secs = 5                # 1..60
@@ -2568,6 +4048,8 @@ follow_playing = true             # 切歌时列表跟随当前曲
 history_limit = 100               # 0..1000；用于 prev 回退
 gapless = true
 preload = true
+prefetch_next = true              # 在线播放时预取下一首
+mix_queue = true                  # true = 本地 + 在线混排队列；false = 仅本地
 crossfade_ms = 0                  # 0..15000；>0 时覆盖 gapless
 replaygain = "off"                # off | track | album
 replaygain_preamp_db = 0.0        # -15.0..15.0
@@ -2579,6 +4061,19 @@ sample_rate = "auto"              # auto | 44100 | 48000 | 96000
 resampler_quality = "high"        # high | medium（仅在需要重采样时生效）
 output_buffer_ms = 150            # 50..500
 decode_ahead_ms = 3000            # 1000..10000
+equalizer_enabled = false         # 均衡器开关（默认关闭；仅设置页可调）
+equalizer_preset = "flat"         # flat | pop | rock | jazz | classical | bass | treble | vocal | custom
+equalizer_preamp_db = 0.0         # 前置增益，-12.0..=12.0 dB（可用于防削波）
+equalizer_band_31 = 0.0           # 31 Hz，-12.0..=12.0 dB
+equalizer_band_62 = 0.0           # 62 Hz，-12.0..=12.0 dB
+equalizer_band_125 = 0.0          # 125 Hz，-12.0..=12.0 dB
+equalizer_band_250 = 0.0          # 250 Hz，-12.0..=12.0 dB
+equalizer_band_500 = 0.0          # 500 Hz，-12.0..=12.0 dB
+equalizer_band_1000 = 0.0         # 1000 Hz，-12.0..=12.0 dB
+equalizer_band_2000 = 0.0         # 2000 Hz，-12.0..=12.0 dB
+equalizer_band_4000 = 0.0         # 4000 Hz，-12.0..=12.0 dB
+equalizer_band_8000 = 0.0         # 8000 Hz，-12.0..=12.0 dB
+equalizer_band_16000 = 0.0        # 16000 Hz，-12.0..=12.0 dB
 
 [library]
 default_dir = ""                  # "" = 当前目录；支持 ~ 展开
@@ -2608,18 +4103,39 @@ cover_cache_items = 64            # 1..512
 cover_cache_mb = 96               # 8..1024
 kitty_transport = "auto"          # auto | direct | shm
 spectrum = true
-spectrum_bands = 16               # 8..64
+spectrum_style = "caps"           # caps | bars | mirror | dots | blocks | wave | vector | rings（旧 peaks 兼容映射 caps）
+spectrum_bands = 32               # 16..64
+spectrum_rows = 7                 # 4..8
+spectrum_smoothing = 0.5          # 0.0..0.95
 spectrum_fps = 30                 # 5..60
-spectrum_smoothing = 0.6          # 0.0..0.95
-kitty_z = "auto"                 # auto | on | off；负 z 让封面画在文字之下（浮层可直接遮挡）
-kitty_z_index = -1100000000      # -2147483648..0；与终端背景图冲突时调整
-spectrum_rows = 6                # 1..12
-spectrum_style = "bars"          # bars | peaks | dots
+spectrum_peaks = true             # 峰值帽
+spectrum_mirror = false           # 镜像（bars / caps / dots / blocks）
+kitty_z = "auto"                  # auto | on | off；负 z 让封面画在文字之下（浮层可直接遮挡）
+kitty_z_index = -1100000000       # -2147483648..0；与终端背景图冲突时调整
+background_normal = "yun"         # yun | shan | xing | none；正常背景预设
+background_stage = "spot"         # spot | aurora | star | none；舞台背景预设
+background_dim_normal = 35        # 0..=100；正常背景变暗（%，5 为步进）
+background_dim_stage = 50         # 0..=100；舞台背景变暗（%，5 为步进）
+background_fit = "cover"          # cover | contain | stretch | center
+background_normal_image = ""      # backgrounds/ 内文件名；空 = 使用正常背景预设
+background_stage_image = ""       # backgrounds/ 内文件名；空 = 使用舞台背景预设
+background_normal_fit = "cover"   # cover | contain | stretch | center；正常自定义图适应
+background_stage_fit = "cover"    # cover | contain | stretch | center；舞台自定义图适应
+background_normal_scale = 1.0     # 0.1..=10.0；正常自定义图缩放
+background_stage_scale = 1.0      # 0.1..=10.0；舞台自定义图缩放
+background_normal_x = 0.0         # -100.0..=100.0；正常自定义图水平位置
+background_stage_x = 0.0          # -100.0..=100.0；舞台自定义图水平位置
+background_normal_y = 0.0         # -100.0..=100.0；正常自定义图垂直位置
+background_stage_y = 0.0          # -100.0..=100.0；舞台自定义图垂直位置
 
 [lyrics]
 enabled = true
+word_lyrics = true                # 逐字歌词
+translation = true                # 翻译
+font_size = "medium"              # small | medium | large；字号档位（终端用歌词条目行距/留白体现）
 search_sidecar = true
 offset_ms = 0                     # -5000..5000
+lyric_frame_divisor = 2           # 1..8；歌词刷新帧率分频
 
 [session]
 background = true                 # false = 关 UI 即停播（旧行为）
@@ -2639,7 +4155,7 @@ mouse = true
 progress_click_seek = true
 scroll_lines = 3                  # 1..20
 icons = "auto"                   # auto | unicode | nerd | ascii
-animations = "auto"              # auto | on | off
+animations = "full"              # full | lite | off（旧值 auto / on 兼容为 full）
 reduce_motion = false            # 等价 animations = "off"（别名，不叠加）
 max_fps = 30                     # 5..60
 led_breathing = false
@@ -2653,18 +4169,40 @@ stage = "cover"                  # cover | lyrics | queue
 show_cover_frame = false
 lyrics_follow = true
 
+[providers.netease]
+enabled = false                   # 启用网易云在线来源
+quality = "hires"                 # standard | higher | exhigh | lossless | hires | jyeffect | vivid | sky | dolby | jymaster
+
+[providers.netease.cache]
+directory = "~/Music/ymp/cache"
+max_size_mb = 2048                # 64..65536（MiB，默认 2 GB）
+max_age_days = 30                 # 1..3650
+clean_on_startup = true           # 启动时清理过期 / 孤儿缓存
+
+[providers.netease.download]
+directory = "~/Music/ymp/downloads"
+transcode = "original"            # original | aac（AAC 256k 为 P1 占位）
+add_to_library = false
+
 # 键位：只写要覆盖的动作即可；完整动作集见 §4.7
 # [keys]
 # detach = ["q", "ctrl+c"]
 # focus_cycle = ["w"]
 # focus_prev = ["ctrl+left"]
-# stage_cycle = ["t"]
+# stage_cycle = []                 # 已移除（右侧仅显示歌词，不再切换右栏）
 # command_palette = ["ctrl+k"]
 # open_dir = ["ctrl+o"]
 # view_all = ["alt+1"]
 # view_albums = ["alt+2"]
 # view_artists = ["alt+3"]
 # view_folders = ["alt+4"]
+# stage = ["ctrl+f"]
+# source_switch = ["tab"]
+# menu = ["m"]
+# lyrics_options = ["l"]
+# spectrum_style_next = ["b"]
+# next = ["n"]
+# prev = ["p"]
 "#;
 
 /// Default configuration text for `--print-default-config`.
@@ -2708,19 +4246,85 @@ mod tests {
         assert_eq!(default_config_toml(), DEFAULT_CONFIG_TOML);
         assert!(DEFAULT_CONFIG_TOML.starts_with("# ~/.config/ym/ymp/config.toml\n"));
         assert!(DEFAULT_CONFIG_TOML.contains("[keys]"));
-        // Spot-check a few values against docs/ymp.md §8.2.
+        // v0.0.3 defaults (docs/ymp-v0.0.3-implementation.md §1.1).
         let c = Config::default();
         assert_eq!(c.lang, Lang::Cn);
-        assert_eq!(c.theme, "auto");
-        assert_eq!(c.playback.volume, 80);
+        assert_eq!(c.theme, "paper");
+        assert_eq!(c.theme, crate::theme::DEFAULT_THEME);
+        assert_eq!(c.playback.volume, 70);
+        assert!(c.playback.mix_queue);
+        assert!(c.playback.prefetch_next);
         assert_eq!(c.playback.default_mode, Preset::Seq);
         assert_eq!(c.audio.device, "default");
         assert_eq!(c.graphics.cell_aspect, CellAspect::Auto);
-        assert_eq!(c.graphics.spectrum_smoothing, 0.6);
+        assert_eq!(c.graphics.spectrum, true);
+        assert_eq!(c.graphics.spectrum_style, SpectrumStyle::Caps);
+        assert_eq!(c.graphics.spectrum_bands, 32);
+        assert_eq!(c.graphics.spectrum_rows, 7);
+        assert_eq!(c.graphics.spectrum_smoothing, 0.5);
+        assert_eq!(c.graphics.spectrum_fps, 30);
+        assert!(c.graphics.spectrum_peaks);
+        assert!(!c.graphics.spectrum_mirror);
+        assert_eq!(c.graphics.background_normal, BackgroundNormal::Yun);
+        assert_eq!(c.graphics.background_stage, BackgroundStage::Spot);
+        assert_eq!(c.graphics.background_dim_normal, 35);
+        assert_eq!(c.graphics.background_dim_stage, 50);
+        assert_eq!(c.graphics.background_fit, BackgroundFit::Cover);
+        assert_eq!(c.graphics.kitty_z, KittyZ::Auto);
+        assert_eq!(c.ui.animations, AnimationMode::Full);
+        assert!(!c.ui.reduce_motion);
+        assert_eq!(c.ui.effective_animations(), AnimationMode::Full);
+        assert!(c.lyrics.enabled);
+        assert!(c.lyrics.search_sidecar);
+        assert_eq!(c.lyrics.offset_ms, 0);
+        assert!(c.lyrics.word_lyrics);
+        assert!(c.lyrics.translation);
+        assert_eq!(c.lyrics.lyric_frame_divisor, 2);
+        assert_eq!(c.lyrics.font_size, LyricFontSize::Medium);
+        assert!(!c.providers.netease.enabled);
+        assert_eq!(c.providers.netease.quality, NeteaseQuality::Hires);
+        assert_eq!(c.providers.netease.cache.directory, "~/Music/ymp/cache");
+        assert_eq!(c.providers.netease.cache.max_size_mb, 2048);
+        assert_eq!(c.providers.netease.cache.max_age_days, 30);
+        assert!(c.providers.netease.cache.clean_on_startup);
+        assert_eq!(c.providers.netease.download.directory, "~/Music/ymp/downloads");
+        assert_eq!(c.providers.netease.download.transcode, DownloadTranscode::Original);
+        assert!(!c.providers.netease.download.add_to_library);
         assert_eq!(c.library.extensions.len(), 10);
         assert_eq!(c.library.cover_names.len(), 7);
         assert_eq!(c.session.idle_exit_secs, 1800);
         assert!(c.keys.is_empty());
+
+        // The printed default config documents the new sections and defaults.
+        for needle in [
+            "theme = \"paper\"",
+            "volume = 70",
+            "prefetch_next = true",
+            "mix_queue = true",
+            "spectrum_style = \"caps\"",
+            "spectrum_bands = 32",
+            "spectrum_rows = 7",
+            "spectrum_smoothing = 0.5",
+            "spectrum_fps = 30",
+            "spectrum_peaks = true",
+            "spectrum_mirror = false",
+            "background_normal = \"yun\"",
+            "background_stage = \"spot\"",
+            "background_dim_normal = 35",
+            "background_dim_stage = 50",
+            "background_fit = \"cover\"",
+            "word_lyrics = true",
+            "translation = true",
+            "font_size = \"medium\"",
+            "lyric_frame_divisor = 2",
+            "animations = \"full\"",
+            "[providers.netease]",
+            "[providers.netease.cache]",
+            "[providers.netease.download]",
+            "quality = \"hires\"",
+        ] {
+            assert!(DEFAULT_CONFIG_TOML.contains(needle), "default config missing {needle:?}");
+        }
     }
 
     #[test]
@@ -2734,7 +4338,14 @@ mod tests {
         let mut seen: HashSet<String> = HashSet::new();
         for action in KEY_ACTIONS {
             let keys = &keymap[*action];
-            assert!(!keys.is_empty(), "no default keys for {action}");
+                // v0.0.3: cycle_mode (m → menu) is intentionally unbound by default;
+                // the stage side-column cycle was removed (right column is lyrics only).
+            if keys.is_empty() {
+                assert!(
+                    matches!(*action, "cycle_mode" | "stage_cycle"),
+                    "unexpected unbound default action: {action}"
+                );
+            }
             for key in keys {
                 let canonical = normalize_key(key).unwrap_or_else(|e| panic!("{action}: {key}: {e}"));
                 assert!(
@@ -2910,6 +4521,8 @@ follow_playing = false
 history_limit = 0
 gapless = false
 preload = false
+prefetch_next = false
+mix_queue = false
 crossfade_ms = 1200
 replaygain = "album"
 replaygain_preamp_db = -3.5
@@ -2950,14 +4563,26 @@ cover_cache_items = 32
 cover_cache_mb = 64
 kitty_transport = "direct"
 spectrum = false
-spectrum_bands = 32
+spectrum_style = "rings"
+spectrum_bands = 64
+spectrum_rows = 8
 spectrum_fps = 24
 spectrum_smoothing = 0.25
+spectrum_peaks = false
+spectrum_mirror = true
+background_normal = "xing"
+background_stage = "aurora"
+background_dim_normal = 45
+background_dim_stage = 62
+background_fit = "contain"
 
 [lyrics]
 enabled = false
+word_lyrics = false
+translation = false
 search_sidecar = false
 offset_ms = -250
+lyric_frame_divisor = 3
 
 [session]
 background = false
@@ -2976,9 +4601,25 @@ toast_ms = 5000
 mouse = false
 progress_click_seek = false
 scroll_lines = 7
+animations = "lite"
+
+[providers.netease]
+enabled = true
+quality = "dolby"
+
+[providers.netease.cache]
+directory = "~/Music/custom-cache"
+max_size_mb = 4096
+max_age_days = 90
+clean_on_startup = false
+
+[providers.netease.download]
+directory = "~/Music/custom-downloads"
+transcode = "aac"
+add_to_library = true
 
 [keys]
-next = ["n", "tab"]
+next = ["n"]
 prev = []
 play_pause = ["space"]
 "#;
@@ -3000,6 +4641,8 @@ play_pause = ["space"]
         assert_eq!(c.playback.history_limit, 0);
         assert!(!c.playback.gapless);
         assert!(!c.playback.preload);
+        assert!(!c.playback.prefetch_next);
+        assert!(!c.playback.mix_queue);
         assert_eq!(c.playback.crossfade_ms, 1200);
         assert_eq!(c.playback.replaygain, ReplayGain::Album);
         assert_eq!(c.playback.replaygain_preamp_db, -3.5);
@@ -3037,13 +4680,25 @@ play_pause = ["space"]
         assert_eq!(c.graphics.cover_cache_mb, 64);
         assert_eq!(c.graphics.kitty_transport, KittyTransport::Direct);
         assert!(!c.graphics.spectrum);
-        assert_eq!(c.graphics.spectrum_bands, 32);
+        assert_eq!(c.graphics.spectrum_style, SpectrumStyle::Rings);
+        assert_eq!(c.graphics.spectrum_bands, 64);
+        assert_eq!(c.graphics.spectrum_rows, 8);
         assert_eq!(c.graphics.spectrum_fps, 24);
         assert_eq!(c.graphics.spectrum_smoothing, 0.25);
+        assert!(!c.graphics.spectrum_peaks);
+        assert!(c.graphics.spectrum_mirror);
+        assert_eq!(c.graphics.background_normal, BackgroundNormal::Xing);
+        assert_eq!(c.graphics.background_stage, BackgroundStage::Aurora);
+        assert_eq!(c.graphics.background_dim_normal, 45);
+        assert_eq!(c.graphics.background_dim_stage, 62);
+        assert_eq!(c.graphics.background_fit, BackgroundFit::Contain);
 
         assert!(!c.lyrics.enabled);
+        assert!(!c.lyrics.word_lyrics);
+        assert!(!c.lyrics.translation);
         assert!(!c.lyrics.search_sidecar);
         assert_eq!(c.lyrics.offset_ms, -250);
+        assert_eq!(c.lyrics.lyric_frame_divisor, 3);
 
         assert!(!c.session.background);
         assert_eq!(c.session.idle_exit_secs, 0);
@@ -3059,12 +4714,23 @@ play_pause = ["space"]
         assert!(!c.ui.mouse);
         assert!(!c.ui.progress_click_seek);
         assert_eq!(c.ui.scroll_lines, 7);
+        assert_eq!(c.ui.animations, AnimationMode::Lite);
+
+        assert!(c.providers.netease.enabled);
+        assert_eq!(c.providers.netease.quality, NeteaseQuality::Dolby);
+        assert_eq!(c.providers.netease.cache.directory, "~/Music/custom-cache");
+        assert_eq!(c.providers.netease.cache.max_size_mb, 4096);
+        assert_eq!(c.providers.netease.cache.max_age_days, 90);
+        assert!(!c.providers.netease.cache.clean_on_startup);
+        assert_eq!(c.providers.netease.download.directory, "~/Music/custom-downloads");
+        assert_eq!(c.providers.netease.download.transcode, DownloadTranscode::Aac);
+        assert!(c.providers.netease.download.add_to_library);
 
         let keys = c.effective_keymap();
         assert_eq!(keys["prev"], Vec::<String>::new());
         assert!(keys["prev"].is_empty());
         assert_eq!(keys["play_pause"], vec!["space"]);
-        assert_eq!(keys["next"], vec!["n", "tab"]);
+        assert_eq!(keys["next"], vec!["n"]);
         assert_eq!(keys["detach"], vec!["q", "ctrl+c"]);
         assert_eq!(c.keys_for_action("prev"), Vec::<String>::new());
 
@@ -3079,6 +4745,7 @@ play_pause = ["space"]
         assert_eq!(partial.lyrics, LyricsConfig::default());
         assert_eq!(partial.session, SessionConfig::default());
         assert_eq!(partial.integration, IntegrationConfig::default());
+        assert_eq!(partial.providers, ProvidersConfig::default());
 
         // inline tables work too
         let inline = parse_str("playback = { volume = 33, default_mode = \"all\" }\n", "i.toml")
@@ -3286,15 +4953,116 @@ play_pause = ["space"]
             2,
         );
         expect_err(
-            "[graphics]\nspectrum_bands = 7\n",
+            "[graphics]\nspectrum_bands = 15\n",
             "graphics.spectrum_bands",
-            "8..=64",
+            "16..=64",
+            2,
+        );
+        expect_err(
+            "[graphics]\nspectrum_bands = 65\n",
+            "graphics.spectrum_bands",
+            "16..=64",
+            2,
+        );
+        expect_err(
+            "[graphics]\nspectrum_rows = 3\n",
+            "graphics.spectrum_rows",
+            "4..=8",
+            2,
+        );
+        expect_err(
+            "[graphics]\nspectrum_rows = 9\n",
+            "graphics.spectrum_rows",
+            "4..=8",
             2,
         );
         expect_err(
             "[graphics]\nspectrum_fps = 61\n",
             "graphics.spectrum_fps",
             "5..=60",
+            2,
+        );
+        expect_err(
+            "[graphics]\nspectrum_fps = 4\n",
+            "graphics.spectrum_fps",
+            "5..=60",
+            2,
+        );
+        expect_err(
+            "[graphics]\nspectrum_peaks = 1\n",
+            "graphics.spectrum_peaks",
+            "expected boolean",
+            2,
+        );
+        expect_err(
+            "[graphics]\nspectrum_mirror = \"yes\"\n",
+            "graphics.spectrum_mirror",
+            "expected boolean",
+            2,
+        );
+        expect_err(
+            "[graphics]\nbackground_normal = \"moon\"\n",
+            "graphics.background_normal",
+            "yun | shan | xing | none",
+            2,
+        );
+        expect_err(
+            "[graphics]\nbackground_stage = \"nebula\"\n",
+            "graphics.background_stage",
+            "spot | aurora | star | none",
+            2,
+        );
+        // Dim accepts every integer percent in 0..=100 (5% steps in the UI):
+        // old defaults (35/50) and the legacy stage value 62 stay valid.
+        for value in [0, 5, 25, 30, 35, 45, 50, 60, 62, 100] {
+            let text = format!(
+                "[graphics]\nbackground_dim_normal = {value}\nbackground_dim_stage = {value}\n"
+            );
+            let parsed = parse_str(&text, "dim.toml").unwrap();
+            assert!(parsed.warnings.is_empty(), "{value}: {:?}", parsed.warnings);
+            assert_eq!(parsed.config.graphics.background_dim_normal, value);
+            assert_eq!(parsed.config.graphics.background_dim_stage, value);
+        }
+        expect_err(
+            "[graphics]\nbackground_dim_normal = -1\n",
+            "graphics.background_dim_normal",
+            "0..=100",
+            2,
+        );
+        expect_err(
+            "[graphics]\nbackground_dim_normal = 101\n",
+            "graphics.background_dim_normal",
+            "0..=100",
+            2,
+        );
+        expect_err(
+            "[graphics]\nbackground_dim_normal = \"35\"\n",
+            "graphics.background_dim_normal",
+            "expected integer",
+            2,
+        );
+        expect_err(
+            "[graphics]\nbackground_dim_stage = -1\n",
+            "graphics.background_dim_stage",
+            "0..=100",
+            2,
+        );
+        expect_err(
+            "[graphics]\nbackground_dim_stage = 101\n",
+            "graphics.background_dim_stage",
+            "0..=100",
+            2,
+        );
+        expect_err(
+            "[graphics]\nbackground_fit = \"tile\"\n",
+            "graphics.background_fit",
+            "cover | contain | stretch | center",
+            2,
+        );
+        expect_err(
+            "[graphics]\nspectrum_style = \"spiral\"\n",
+            "graphics.spectrum_style",
+            "caps | bars | mirror | dots | blocks | wave | vector | rings",
             2,
         );
         expect_err(
@@ -3347,13 +5115,13 @@ play_pause = ["space"]
     fn key_overrides_validate_syntax_conflicts_and_unbinding() {
         // valid overrides
         let parsed = parse_str(
-            "[keys]\nnext = [\"n\", \"tab\"]\nhelp = [\"?\"]\nprev = []\n",
+            "[keys]\nnext = [\"n\"]\nhelp = [\"?\"]\nprev = []\n",
             "k.toml",
         )
         .unwrap();
         assert!(parsed.warnings.is_empty());
         let map = parsed.config.effective_keymap();
-        assert_eq!(map["next"], vec!["n", "tab"]);
+        assert_eq!(map["next"], vec!["n"]);
         assert_eq!(map["help"], vec!["?"]);
         assert!(map["prev"].is_empty());
         assert_eq!(map["detach"], vec!["q", "ctrl+c"]);
@@ -3385,10 +5153,13 @@ play_pause = ["space"]
         assert_eq!(err.key.as_deref(), Some("keys.next"));
         assert_eq!(err.line, 3);
 
-        // backtab is the same physical key as shift+tab
-        let err = parse_str("[keys]\nnext = [\"backtab\"]\n", "/x/config.toml").unwrap_err();
-        assert!(err.message.contains("shift+tab"), "{err}");
-        assert!(err.message.contains("prev"), "{err}");
+        // Tab belongs to source_switch by default now; next/prev no longer use it.
+        let err = parse_str("[keys]\nnext = [\"tab\"]\n", "/x/config.toml").unwrap_err();
+        assert!(err.message.contains("tab"), "{err}");
+        assert!(err.message.contains("source_switch"), "{err}");
+        // backtab canonicalises to shift+tab, which no default action owns.
+        let parsed = parse_str("[keys]\nnext = [\"backtab\"]\n", "k.toml").unwrap();
+        assert_eq!(parsed.config.effective_keymap()["next"], vec!["backtab"]);
 
         // unknown action is an error, unlike unknown keys elsewhere
         let err = parse_str("[keys]\nfrobnicate = [\"x\"]\n", "/x/config.toml").unwrap_err();
@@ -3849,8 +5620,13 @@ lyrics_follow = false
 [graphics]
 kitty_z = "on"
 kitty_z_index = -1200000000
-spectrum_rows = 12
+spectrum_rows = 8
 spectrum_style = "dots"
+background_normal = "shan"
+background_stage = "star"
+background_dim_normal = 25
+background_dim_stage = 35
+background_fit = "stretch"
 "#;
         let parsed = parse_str(text, "new.toml").unwrap();
         assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
@@ -3858,7 +5634,9 @@ spectrum_style = "dots"
         assert_eq!(c.theme_auto_dark, "glass");
         assert_eq!(c.theme_auto_light, "amber");
         assert_eq!(c.ui.icons, IconSet::Nerd);
-        assert_eq!(c.ui.animations, AnimationMode::On);
+        // Legacy "on" (and "auto") parse to Full.
+        assert_eq!(c.ui.animations, AnimationMode::Full);
+        assert_eq!(c.ui.effective_animations(), AnimationMode::Off);
         assert!(c.ui.reduce_motion);
         assert_eq!(c.ui.max_fps, 60);
         assert!(c.ui.led_breathing);
@@ -3873,13 +5651,20 @@ spectrum_style = "dots"
         assert!(!c.ui.lyrics_follow);
         assert_eq!(c.graphics.kitty_z, KittyZ::On);
         assert_eq!(c.graphics.kitty_z_index, -1_200_000_000);
-        assert_eq!(c.graphics.spectrum_rows, 12);
+        assert_eq!(c.graphics.spectrum_rows, 8);
         assert_eq!(c.graphics.spectrum_style, SpectrumStyle::Dots);
+        assert_eq!(c.graphics.background_normal, BackgroundNormal::Shan);
+        assert_eq!(c.graphics.background_stage, BackgroundStage::Star);
+        assert_eq!(c.graphics.background_dim_normal, 25);
+        assert_eq!(c.graphics.background_dim_stage, 35);
+        assert_eq!(c.graphics.background_fit, BackgroundFit::Stretch);
 
-        // Display / as_str round trip for every new enum.
+        // Display / as_str round trip for every enum.
         for (rendered, expected) in [
             (IconSet::Auto.to_string(), "auto"),
             (IconSet::Ascii.to_string(), "ascii"),
+            (AnimationMode::Full.to_string(), "full"),
+            (AnimationMode::Lite.to_string(), "lite"),
             (AnimationMode::Off.to_string(), "off"),
             (BackgroundMode::Tint.to_string(), "tint"),
             (ProgressStyle::Bar.to_string(), "bar"),
@@ -3888,13 +5673,56 @@ spectrum_style = "dots"
             (LayoutMode::Single.to_string(), "single"),
             (StageTab::Queue.to_string(), "queue"),
             (KittyZ::Off.to_string(), "off"),
-            (SpectrumStyle::Peaks.to_string(), "peaks"),
+            (SpectrumStyle::Caps.to_string(), "caps"),
+            (SpectrumStyle::Bars.to_string(), "bars"),
+            (SpectrumStyle::Mirror.to_string(), "mirror"),
+            (SpectrumStyle::Dots.to_string(), "dots"),
+            (SpectrumStyle::Blocks.to_string(), "blocks"),
+            (SpectrumStyle::Wave.to_string(), "wave"),
+            (SpectrumStyle::Vector.to_string(), "vector"),
+            (SpectrumStyle::Rings.to_string(), "rings"),
+            (BackgroundNormal::Yun.to_string(), "yun"),
+            (BackgroundNormal::Shan.to_string(), "shan"),
+            (BackgroundNormal::Xing.to_string(), "xing"),
+            (BackgroundNormal::None.to_string(), "none"),
+            (BackgroundStage::Spot.to_string(), "spot"),
+            (BackgroundStage::Aurora.to_string(), "aurora"),
+            (BackgroundStage::Star.to_string(), "star"),
+            (BackgroundStage::None.to_string(), "none"),
+            (NeteaseQuality::Standard.to_string(), "standard"),
+            (NeteaseQuality::Higher.to_string(), "higher"),
+            (NeteaseQuality::Exhigh.to_string(), "exhigh"),
+            (NeteaseQuality::Lossless.to_string(), "lossless"),
+            (NeteaseQuality::Hires.to_string(), "hires"),
+            (NeteaseQuality::Jyeffect.to_string(), "jyeffect"),
+            (NeteaseQuality::Vivid.to_string(), "vivid"),
+            (NeteaseQuality::Sky.to_string(), "sky"),
+            (NeteaseQuality::Dolby.to_string(), "dolby"),
+            (NeteaseQuality::Jymaster.to_string(), "jymaster"),
+            (DownloadTranscode::Original.to_string(), "original"),
+            (DownloadTranscode::Aac.to_string(), "aac"),
+            (BackgroundFit::Cover.to_string(), "cover"),
+            (BackgroundFit::Contain.to_string(), "contain"),
+            (BackgroundFit::Stretch.to_string(), "stretch"),
+            (BackgroundFit::Center.to_string(), "center"),
         ] {
             assert_eq!(rendered, expected);
         }
         assert_eq!(IconSet::allowed(), "auto | unicode | nerd | ascii");
         assert_eq!(KittyZ::allowed(), "auto | on | off");
-        assert_eq!(SpectrumStyle::allowed(), "bars | peaks | dots");
+        assert_eq!(AnimationMode::allowed(), "full | lite | off");
+        assert_eq!(
+            SpectrumStyle::allowed(),
+            "caps | bars | mirror | dots | blocks | wave | vector | rings"
+        );
+        assert_eq!(BackgroundNormal::allowed(), "yun | shan | xing | none");
+        assert_eq!(BackgroundStage::allowed(), "spot | aurora | star | none");
+        assert_eq!(
+            NeteaseQuality::allowed(),
+            "standard | higher | exhigh | lossless | hires | jyeffect | vivid | sky | dolby | jymaster"
+        );
+        assert_eq!(DownloadTranscode::allowed(), "original | aac");
+        assert_eq!(BackgroundFit::allowed(), "cover | contain | stretch | center");
 
         // Omitted keys keep the documented defaults.
         let defaults = parse_str("", "empty.toml").unwrap().config;
@@ -3906,8 +5734,21 @@ spectrum_style = "dots"
         assert_eq!(defaults.ui.density, Density::Cozy);
         assert_eq!(defaults.graphics.kitty_z, KittyZ::Auto);
         assert_eq!(defaults.graphics.kitty_z_index, -1_100_000_000);
-        assert_eq!(defaults.graphics.spectrum_rows, 6);
-        assert_eq!(defaults.graphics.spectrum_style, SpectrumStyle::Bars);
+        assert_eq!(defaults.graphics.spectrum_rows, 7);
+        assert_eq!(defaults.graphics.spectrum_style, SpectrumStyle::Caps);
+        assert_eq!(defaults.graphics.spectrum_bands, 32);
+        assert_eq!(defaults.graphics.spectrum_smoothing, 0.5);
+        assert_eq!(defaults.graphics.spectrum_fps, 30);
+        assert!(defaults.graphics.spectrum_peaks);
+        assert!(!defaults.graphics.spectrum_mirror);
+        assert_eq!(defaults.ui.animations, AnimationMode::Full);
+        assert_eq!(defaults.playback.volume, 70);
+        assert!(defaults.playback.mix_queue);
+        assert!(defaults.playback.prefetch_next);
+        assert_eq!(defaults.lyrics.word_lyrics, true);
+        assert_eq!(defaults.lyrics.translation, true);
+        assert_eq!(defaults.lyrics.lyric_frame_divisor, 2);
+        assert_eq!(defaults.providers, ProvidersConfig::default());
     }
 
     #[test]
@@ -3921,7 +5762,7 @@ spectrum_style = "dots"
             "auto | unicode | nerd | ascii",
             2,
         );
-        expect_err("[ui]\nanimations = \"maybe\"\n", "ui.animations", "auto | on | off", 2);
+        expect_err("[ui]\nanimations = \"maybe\"\n", "ui.animations", "full | lite | off", 2);
         expect_err("[ui]\nbackground = \"wallpaper\"\n", "ui.background", "terminal | solid | tint", 2);
         expect_err(
             "[ui]\nprogress_style = \"slider\"\n",
@@ -3955,12 +5796,12 @@ spectrum_style = "dots"
             "expected integer",
             2,
         );
-        expect_err("[graphics]\nspectrum_rows = 0\n", "graphics.spectrum_rows", "1..=12", 2);
-        expect_err("[graphics]\nspectrum_rows = 13\n", "graphics.spectrum_rows", "1..=12", 2);
+        expect_err("[graphics]\nspectrum_rows = 0\n", "graphics.spectrum_rows", "4..=8", 2);
+        expect_err("[graphics]\nspectrum_rows = 13\n", "graphics.spectrum_rows", "4..=8", 2);
         expect_err(
-            "[graphics]\nspectrum_style = \"wave\"\n",
+            "[graphics]\nspectrum_style = \"spiral\"\n",
             "graphics.spectrum_style",
-            "bars | peaks | dots",
+            "caps | bars | mirror | dots | blocks | wave | vector | rings",
             2,
         );
 
@@ -3969,13 +5810,34 @@ spectrum_style = "dots"
 
         // The documented extremes are accepted.
         let edge = parse_str(
-            "[graphics]\nkitty_z_index = -2147483648\nspectrum_rows = 1\n",
+            "[graphics]\nkitty_z_index = -2147483648\nspectrum_rows = 4\nspectrum_bands = 16\nbackground_dim_normal = 25\nbackground_dim_stage = 62\n[lyrics]\nlyric_frame_divisor = 8\n[playback]\nvolume = 100\n[providers.netease.cache]\nmax_size_mb = 64\nmax_age_days = 3650\n",
             "edge.toml",
         )
         .unwrap()
         .config;
         assert_eq!(edge.graphics.kitty_z_index, i32::MIN);
-        assert_eq!(edge.graphics.spectrum_rows, 1);
+        assert_eq!(edge.graphics.spectrum_rows, 4);
+        assert_eq!(edge.graphics.spectrum_bands, 16);
+        assert_eq!(edge.graphics.background_dim_normal, 25);
+        assert_eq!(edge.graphics.background_dim_stage, 62);
+        assert_eq!(edge.lyrics.lyric_frame_divisor, 8);
+        assert_eq!(edge.playback.volume, 100);
+        assert_eq!(edge.providers.netease.cache.max_size_mb, 64);
+        assert_eq!(edge.providers.netease.cache.max_age_days, 3650);
+
+        let high = parse_str(
+            "[graphics]\nspectrum_rows = 8\nspectrum_bands = 64\nbackground_dim_normal = 45\nbackground_dim_stage = 35\n[lyrics]\nlyric_frame_divisor = 1\n[providers.netease.cache]\nmax_size_mb = 65536\nmax_age_days = 1\n",
+            "high.toml",
+        )
+        .unwrap()
+        .config;
+        assert_eq!(high.graphics.spectrum_rows, 8);
+        assert_eq!(high.graphics.spectrum_bands, 64);
+        assert_eq!(high.graphics.background_dim_normal, 45);
+        assert_eq!(high.graphics.background_dim_stage, 35);
+        assert_eq!(high.lyrics.lyric_frame_divisor, 1);
+        assert_eq!(high.providers.netease.cache.max_size_mb, 65536);
+        assert_eq!(high.providers.netease.cache.max_age_days, 1);
     }
 
     #[test]
@@ -3993,8 +5855,19 @@ spectrum_style = "dots"
         ] {
             assert!(KEY_ACTIONS.contains(&action), "{action} missing from KEY_ACTIONS");
         }
-        // The 48 pre-existing actions are all still present (48 + 9 new).
-        assert_eq!(KEY_ACTIONS.len(), 57);
+        // Cloud II layer actions are configurable too (57 + 6 + 1 new = 64).
+        for action in [
+            "stage",
+            "source_switch",
+            "menu",
+            "downloads",
+            "lyrics_options",
+            "spectrum_style_next",
+            "search_scope_next",
+        ] {
+            assert!(KEY_ACTIONS.contains(&action), "{action} missing from KEY_ACTIONS");
+        }
+        assert_eq!(KEY_ACTIONS.len(), 64);
         assert_eq!(DEFAULT_KEYS.len(), KEY_ACTIONS.len());
         for action in [
             "detach", "quit", "back", "help", "play_pause", "play_selected", "next", "prev",
@@ -4013,7 +5886,9 @@ spectrum_style = "dots"
         let map = Config::default().effective_keymap();
         assert_eq!(map["focus_cycle"], vec!["w"]);
         assert_eq!(map["focus_prev"], vec!["ctrl+left"]);
-        assert_eq!(map["stage_cycle"], vec!["t"]);
+        // stage_cycle is kept as a configurable action but unbound by default
+        // (the right column always shows lyrics; t no longer switches it).
+        assert!(map["stage_cycle"].is_empty());
         assert_eq!(map["command_palette"], vec!["ctrl+k"]);
         assert_eq!(map["open_dir"], vec!["ctrl+o"]);
         assert_eq!(map["view_all"], vec!["alt+1"]);
@@ -4055,5 +5930,1578 @@ spectrum_style = "dots"
         assert_eq!(lang, None);
         assert_eq!(invalid, Some((1, "nope".to_string())));
     }
+
+    #[test]
+    fn v0_0_3_legacy_spectrum_peaks_and_animation_values_map_to_new_defaults() {
+        let legacy = parse_str(
+            "[graphics]\nspectrum_style = \"peaks\"\n[ui]\nanimations = \"auto\"\n",
+            "legacy.toml",
+        )
+        .unwrap();
+        assert!(legacy.warnings.is_empty(), "{:?}", legacy.warnings);
+        assert_eq!(legacy.config.graphics.spectrum_style, SpectrumStyle::Caps);
+        assert_eq!(legacy.config.ui.animations, AnimationMode::Full);
+        assert_eq!(SpectrumStyle::Peaks, SpectrumStyle::Caps);
+        assert_eq!(SpectrumStyle::parse("peaks"), Some(SpectrumStyle::Caps));
+        assert_eq!(SpectrumStyle::parse("caps"), Some(SpectrumStyle::Caps));
+        assert_eq!(SpectrumStyle::Peaks.as_str(), "caps");
+        assert_eq!(SpectrumStyle::ALL.len(), 8);
+        for raw in [
+            "caps", "bars", "mirror", "dots", "blocks", "wave", "vector", "rings",
+        ] {
+            assert_eq!(SpectrumStyle::parse(raw).and_then(|s| Some(s.as_str())), Some(raw));
+        }
+        assert_eq!(SpectrumStyle::parse("spiral"), None);
+
+        assert_eq!(AnimationMode::ALL.len(), 3);
+        for (raw, expected) in [
+            ("full", AnimationMode::Full),
+            ("auto", AnimationMode::Full),
+            ("on", AnimationMode::Full),
+            ("lite", AnimationMode::Lite),
+            ("off", AnimationMode::Off),
+        ] {
+            assert_eq!(AnimationMode::parse(raw), Some(expected), "{raw}");
+        }
+        assert_eq!(AnimationMode::parse("sometimes"), None);
+        assert_eq!(AnimationMode::Full.as_str(), "full");
+
+        let on = parse_str("[ui]\nanimations = \"on\"\n", "legacy.toml").unwrap();
+        assert!(on.warnings.is_empty());
+        assert_eq!(on.config.ui.animations, AnimationMode::Full);
+        let off = parse_str("[ui]\nanimations = \"off\"\n", "legacy.toml").unwrap();
+        assert_eq!(off.config.ui.animations, AnimationMode::Off);
+        assert_eq!(off.config.ui.effective_animations(), AnimationMode::Off);
+
+        // reduce_motion is an off alias and never conflicts with animations.
+        let reduced = parse_str(
+            "[ui]\nanimations = \"full\"\nreduce_motion = true\n",
+            "legacy.toml",
+        )
+        .unwrap();
+        assert!(reduced.warnings.is_empty());
+        assert_eq!(reduced.config.ui.animations, AnimationMode::Full);
+        assert_eq!(reduced.config.ui.effective_animations(), AnimationMode::Off);
+        let soft = parse_str(
+            "[ui]\nanimations = \"lite\"\nreduce_motion = false\n",
+            "legacy.toml",
+        )
+        .unwrap();
+        assert_eq!(soft.config.ui.effective_animations(), AnimationMode::Lite);
+    }
+
+    #[test]
+    fn providers_subtree_defaults_parse_ranges_and_unknown_keys() {
+        let defaults = parse_str("", "empty.toml").unwrap().config;
+        assert_eq!(defaults.providers, ProvidersConfig::default());
+        let n = &defaults.providers.netease;
+        assert!(!n.enabled);
+        assert_eq!(n.quality, NeteaseQuality::Hires);
+        assert_eq!(NeteaseQuality::DEFAULT, NeteaseQuality::Hires);
+        assert_eq!(NeteaseQuality::BASIC.len(), 5);
+        assert_eq!(NeteaseQuality::SPECIAL.len(), 5);
+        assert!(!NeteaseQuality::Hires.is_special());
+        for special in NeteaseQuality::SPECIAL {
+            assert!(special.is_special(), "{special}");
+        }
+        assert_eq!(n.cache.directory, "~/Music/ymp/cache");
+        assert_eq!(n.cache.max_size_mb, 2048);
+        assert_eq!(n.cache.max_age_days, 30);
+        assert!(n.cache.clean_on_startup);
+        assert_eq!(n.download.directory, "~/Music/ymp/downloads");
+        assert_eq!(n.download.transcode, DownloadTranscode::Original);
+        assert!(!n.download.add_to_library);
+
+        // An empty [providers.netease] table keeps defaults.
+        let minimal = parse_str("[providers.netease]\n", "p.toml").unwrap();
+        assert!(minimal.warnings.is_empty());
+        assert_eq!(minimal.config.providers, ProvidersConfig::default());
+
+        // Inline tables work.
+        let inline = parse_str(
+            "providers = { netease = { enabled = true, quality = \"sky\", cache = { max_size_mb = 512 }, download = { transcode = \"aac\" } } }\n",
+            "p.toml",
+        )
+        .unwrap();
+        assert!(inline.warnings.is_empty(), "{:?}", inline.warnings);
+        assert!(inline.config.providers.netease.enabled);
+        assert_eq!(inline.config.providers.netease.quality, NeteaseQuality::Sky);
+        assert_eq!(inline.config.providers.netease.cache.max_size_mb, 512);
+        assert_eq!(inline.config.providers.netease.cache.directory, "~/Music/ymp/cache");
+        assert_eq!(inline.config.providers.netease.cache.max_age_days, 30);
+        assert_eq!(inline.config.providers.netease.download.transcode, DownloadTranscode::Aac);
+        assert!(!inline.config.providers.netease.download.add_to_library);
+
+        // Every quality tier parses.
+        for q in NeteaseQuality::ALL {
+            let text = format!("[providers.netease]\nquality = \"{}\"\n", q.as_str());
+            let parsed = parse_str(&text, "q.toml").unwrap();
+            assert!(parsed.warnings.is_empty());
+            assert_eq!(parsed.config.providers.netease.quality, *q);
+        }
+
+        // Types and ranges fail with dotted key + line + allowed values.
+        let cases: &[(&str, &str, &str)] = &[
+            (
+                "[providers.netease]\nenabled = \"yes\"\n",
+                "providers.netease.enabled",
+                "expected boolean",
+            ),
+            (
+                "[providers.netease]\nquality = \"ultra\"\n",
+                "providers.netease.quality",
+                "standard | higher | exhigh | lossless | hires | jyeffect | vivid | sky | dolby | jymaster",
+            ),
+            (
+                "[providers.netease.cache]\ndirectory = 1\n",
+                "providers.netease.cache.directory",
+                "expected string",
+            ),
+            (
+                "[providers.netease.cache]\nmax_size_mb = 63\n",
+                "providers.netease.cache.max_size_mb",
+                "64..=65536",
+            ),
+            (
+                "[providers.netease.cache]\nmax_size_mb = 65537\n",
+                "providers.netease.cache.max_size_mb",
+                "64..=65536",
+            ),
+            (
+                "[providers.netease.cache]\nmax_age_days = 0\n",
+                "providers.netease.cache.max_age_days",
+                "1..=3650",
+            ),
+            (
+                "[providers.netease.cache]\nmax_age_days = 3651\n",
+                "providers.netease.cache.max_age_days",
+                "1..=3650",
+            ),
+            (
+                "[providers.netease.cache]\nclean_on_startup = 1\n",
+                "providers.netease.cache.clean_on_startup",
+                "expected boolean",
+            ),
+            (
+                "[providers.netease.download]\ndirectory = []\n",
+                "providers.netease.download.directory",
+                "expected string",
+            ),
+            (
+                "[providers.netease.download]\ntranscode = \"opus\"\n",
+                "providers.netease.download.transcode",
+                "original | aac",
+            ),
+            (
+                "[providers.netease.download]\nadd_to_library = \"no\"\n",
+                "providers.netease.download.add_to_library",
+                "expected boolean",
+            ),
+        ];
+        for (text, key, needle) in cases {
+            let err = parse_str(text, "/x/config.toml").unwrap_err();
+            assert_eq!(err.key.as_deref(), Some(*key), "{text}: {err}");
+            assert_eq!(err.line, 2, "{text}: {err}");
+            assert!(err.message.contains(needle), "{text}: {err}");
+            assert!(
+                err.to_string().starts_with(&format!("/x/config.toml:2: {key}:")),
+                "{text}: {err}"
+            );
+        }
+        expect_err("providers = 1\n", "providers", "expected table", 1);
+        expect_err("providers = { netease = 1 }\n", "providers.netease", "expected table", 1);
+        expect_err("[providers.netease]\ncache = 1\n", "providers.netease.cache", "expected table", 2);
+        expect_err(
+            "[providers.netease]\ndownload = []\n",
+            "providers.netease.download",
+            "expected table",
+            2,
+        );
+        expect_err("[providers]\nnetease = \"on\"\n", "providers.netease", "expected table", 2);
+
+        // Unknown keys warn with dotted key and line numbers, never fail.
+        let text = "[providers]\nfoo = 1\n\n[providers.netease]\nbar = 2\n\n[providers.netease.cache]\nbaz = 3\n\n[providers.netease.download]\nqux = 4\n";
+        let parsed = parse_str(text, "/x/config.toml").unwrap();
+        assert_eq!(parsed.config, Config::default());
+        let keys: Vec<(&str, usize)> = parsed
+            .warnings
+            .iter()
+            .map(|w| (w.key.as_str(), w.line))
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                ("providers.foo", 2),
+                ("providers.netease.bar", 5),
+                ("providers.netease.cache.baz", 8),
+                ("providers.netease.download.qux", 11),
+            ]
+        );
+        for warning in &parsed.warnings {
+            assert!(
+                warning
+                    .to_string()
+                    .starts_with("/x/config.toml:")
+                    && warning.to_string().contains("unknown key"),
+                "{warning}"
+            );
+        }
+    }
+
+    #[test]
+    fn lyrics_and_playback_new_keys_validate_and_keep_defaults() {
+        let defaults = parse_str("", "empty.toml").unwrap().config;
+        assert!(defaults.lyrics.word_lyrics);
+        assert!(defaults.lyrics.translation);
+        assert_eq!(defaults.lyrics.lyric_frame_divisor, 2);
+        assert_eq!(defaults.lyrics.font_size, LyricFontSize::Medium);
+        assert_eq!(defaults.playback.volume, 70);
+        assert!(defaults.playback.mix_queue);
+        assert!(defaults.playback.prefetch_next);
+
+        expect_err("[lyrics]\nword_lyrics = 1\n", "lyrics.word_lyrics", "expected boolean", 2);
+        expect_err(
+            "[lyrics]\ntranslation = \"yes\"\n",
+            "lyrics.translation",
+            "expected boolean",
+            2,
+        );
+        expect_err(
+            "[lyrics]\nlyric_frame_divisor = 0\n",
+            "lyrics.lyric_frame_divisor",
+            "1..=8",
+            2,
+        );
+        expect_err(
+            "[lyrics]\nlyric_frame_divisor = 9\n",
+            "lyrics.lyric_frame_divisor",
+            "1..=8",
+            2,
+        );
+        expect_err(
+            "[lyrics]\nlyric_frame_divisor = \"2\"\n",
+            "lyrics.lyric_frame_divisor",
+            "expected integer",
+            2,
+        );
+        expect_err(
+            "[lyrics]\nfont_size = \"huge\"\n",
+            "lyrics.font_size",
+            "small | medium | large",
+            2,
+        );
+        expect_err(
+            "[lyrics]\nfont_size = 2\n",
+            "lyrics.font_size",
+            "expected a string",
+            2,
+        );
+        expect_err("[playback]\nmix_queue = 1\n", "playback.mix_queue", "expected boolean", 2);
+        expect_err(
+            "[playback]\nprefetch_next = \"on\"\n",
+            "playback.prefetch_next",
+            "expected boolean",
+            2,
+        );
+        expect_err("[playback]\nvolume = 70.5\n", "playback.volume", "expected integer", 2);
+
+        let parsed = parse_str(
+            "[lyrics]\nlyric_frame_divisor = 1\nword_lyrics = false\ntranslation = false\nfont_size = \"large\"\n[playback]\nvolume = 70\nmix_queue = false\n",
+            "n.toml",
+        )
+        .unwrap();
+        assert!(parsed.warnings.is_empty());
+        assert_eq!(parsed.config.lyrics.lyric_frame_divisor, 1);
+        assert_eq!(parsed.config.lyrics.font_size, LyricFontSize::Large);
+        assert!(!parsed.config.lyrics.word_lyrics);
+        assert!(!parsed.config.lyrics.translation);
+        assert!(!parsed.config.playback.mix_queue);
+        assert!(parsed.config.playback.prefetch_next);
+        assert_eq!(parsed.config.playback.volume, 70);
+    }
+
+    #[test]
+    fn lyric_font_size_enum_roundtrips_and_defaults_to_medium() {
+        assert_eq!(LyricFontSize::default(), LyricFontSize::Medium);
+        assert_eq!(
+            LyricFontSize::ALL,
+            &[LyricFontSize::Small, LyricFontSize::Medium, LyricFontSize::Large]
+        );
+        assert_eq!(LyricFontSize::allowed(), "small | medium | large");
+        for size in LyricFontSize::ALL {
+            assert_eq!(LyricFontSize::parse(size.as_str()), Some(*size));
+            assert_eq!(size.to_string(), size.as_str());
+        }
+        assert_eq!(LyricFontSize::Small.gap_rows(), 0);
+        assert_eq!(LyricFontSize::Medium.gap_rows(), 1);
+        assert_eq!(LyricFontSize::Large.gap_rows(), 2);
+        assert!(LyricFontSize::parse("huge").is_none());
+        assert!(LyricFontSize::parse("").is_none());
+        assert!(LyricFontSize::parse("Medium").is_none());
+
+        // Template advertises the key and the default document parses cleanly.
+        assert!(DEFAULT_CONFIG_TOML.contains("font_size = \"medium\""));
+        let parsed = parse_str(DEFAULT_CONFIG_TOML, "default.toml").unwrap();
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+        assert_eq!(parsed.config.lyrics.font_size, LyricFontSize::Medium);
+
+        // Per-size parsing and error reporting.
+        for (raw, want) in [
+            ("small", LyricFontSize::Small),
+            ("medium", LyricFontSize::Medium),
+            ("large", LyricFontSize::Large),
+        ] {
+            let parsed =
+                parse_str(&format!("[lyrics]\nfont_size = \"{raw}\"\n"), "f.toml").unwrap();
+            assert!(parsed.warnings.is_empty());
+            assert_eq!(parsed.config.lyrics.font_size, want);
+        }
+        let err = parse_str("[lyrics]\nfont_size = \"huge\"\n", "f.toml").unwrap_err();
+        assert_eq!(err.key.as_deref(), Some("lyrics.font_size"));
+        assert_eq!(err.line, 2);
+        assert!(
+            err.message.contains("small | medium | large"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn write_setting_preserves_comments_and_handles_missing_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let original = "# my config\ntheme = \"paper\" # keep theme\nlang = \"cn\"\n\n[playback]\nvolume = 70 # keep volume\nmix_queue = true # keep mix\n\n[graphics]\n# graphics comment\nspectrum_style = \"caps\" # keep style\nbackground_dim_normal = 35 # keep dim\n\n[ui]\nmouse = true # keep mouse\n";
+        fs::write(&path, original).unwrap();
+
+        // Existing leaf: value replaced, inline comment and structure kept.
+        write_setting_to_file(&path, "graphics.spectrum_style", "vector").unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("spectrum_style = \"vector\" # keep style"),
+            "{text}"
+        );
+        for needle in [
+            "# my config",
+            "theme = \"paper\" # keep theme",
+            "volume = 70 # keep volume",
+            "# graphics comment",
+            "mouse = true # keep mouse",
+        ] {
+            assert!(text.contains(needle), "missing {needle:?}:\n{text}");
+        }
+
+        // Bool, integer and float leaves.
+        write_setting_to_file(&path, "ui.mouse", false).unwrap();
+        write_setting_to_file(&path, "playback.volume", 60).unwrap();
+        write_setting_to_file(&path, "graphics.background_dim_normal", 45).unwrap();
+        write_setting_to_file(&path, "graphics.spectrum_smoothing", 0.2_f32).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("mouse = false # keep mouse"), "{text}");
+        assert!(text.contains("volume = 60 # keep volume"), "{text}");
+        assert!(text.contains("background_dim_normal = 45 # keep dim"), "{text}");
+        // f32 keeps its short decimal spelling.
+        assert!(text.contains("spectrum_smoothing = 0.2"), "{text}");
+
+        // Missing leaf in an existing table is inserted into that table.
+        write_setting_to_file(&path, "graphics.spectrum_peaks", false).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        let peaks_pos = text.find("spectrum_peaks = false").unwrap();
+        let ui_pos = text.find("[ui]").unwrap();
+        assert!(
+            peaks_pos < ui_pos,
+            "new graphics key must stay inside [graphics]:\n{text}"
+        );
+
+        // Missing nested tables are appended without rewriting existing bytes.
+        let before_append = text.clone();
+        write_setting_to_file(&path, "providers.netease.cache.max_size_mb", 4096).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with(&before_append), "{text}");
+        assert!(
+            text.ends_with("[providers.netease.cache]\nmax_size_mb = 4096\n"),
+            "{text}"
+        );
+
+        // A second key in the materialised parent tables inserts its leaf
+        // without duplicating or losing tables.
+        write_setting_to_file(&path, "providers.netease.enabled", true).unwrap();
+        write_setting_to_file(&path, "providers.netease.cache.clean_on_startup", false).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        let parsed = parse_str(&text, "config.toml").unwrap();
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+        assert!(parsed.config.providers.netease.enabled);
+        assert_eq!(parsed.config.providers.netease.cache.max_size_mb, 4096);
+        assert!(!parsed.config.providers.netease.cache.clean_on_startup);
+        assert_eq!(parsed.config.graphics.spectrum_style, SpectrumStyle::Vector);
+        assert_eq!(parsed.config.graphics.background_dim_normal, 45);
+        assert!(!parsed.config.graphics.spectrum_peaks);
+        assert_eq!(parsed.config.graphics.spectrum_smoothing, 0.2);
+        assert_eq!(parsed.config.playback.volume, 60);
+        assert!(!parsed.config.ui.mouse);
+        assert!(text.contains("# my config"), "{text}");
+        assert_eq!(text.matches("[providers.netease]").count(), 1, "{text}");
+        assert_eq!(text.matches("[providers.netease.cache]").count(), 1, "{text}");
+        for needle in [
+            "theme = \"paper\" # keep theme",
+            "volume = 60 # keep volume",
+            "spectrum_style = \"vector\" # keep style",
+            "mouse = false # keep mouse",
+        ] {
+            assert!(text.contains(needle), "missing {needle:?}:\n{text}");
+        }
+
+        // Top-level missing key goes after leading comments and before tables.
+        let dir2 = tempfile::tempdir().unwrap();
+        let path2 = dir2.path().join("config.toml");
+        fs::write(&path2, "# header\n\n[playback]\nvolume = 70\n").unwrap();
+        write_setting_to_file(&path2, "theme", "glass").unwrap();
+        let text2 = fs::read_to_string(&path2).unwrap();
+        assert!(
+            text2.starts_with("# header\n\ntheme = \"glass\"\n[playback]\nvolume = 70\n"),
+            "{text2}"
+        );
+        assert_eq!(parse_str(&text2, "config.toml").unwrap().config.theme, "glass");
+
+        // Missing file: created with a header and no temp files left behind.
+        let dir3 = tempfile::tempdir().unwrap();
+        let path3 = dir3.path().join("nested/config.toml");
+        write_setting_to_file(&path3, "providers.netease.cache.clean_on_startup", false).unwrap();
+        let text3 = fs::read_to_string(&path3).unwrap();
+        assert!(text3.starts_with("# ymp preferences\n"), "{text3}");
+        assert!(text3.contains("[providers.netease.cache]"), "{text3}");
+        let parsed3 = parse_str(&text3, "config.toml").unwrap();
+        assert!(parsed3.warnings.is_empty());
+        assert!(!parsed3.config.providers.netease.cache.clean_on_startup);
+        let leftovers: Vec<String> = fs::read_dir(path3.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[test]
+    fn write_setting_validates_schema_and_never_writes_invalid_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let original = "# keep\n[playback]\nvolume = 70 # vol\n";
+        fs::write(&path, original).unwrap();
+
+        // Same value: file untouched byte-for-byte.
+        write_setting_to_file(&path, "playback.volume", 70).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+
+        let cases: Vec<(&str, SettingValue, &str)> = vec![
+            ("ui.bogus", SettingValue::Bool(true), "unknown setting key"),
+            ("mystery.key", SettingValue::Bool(true), "unknown setting key"),
+            ("playback.volume", SettingValue::Integer(101), "0..=100"),
+            ("playback.volume", SettingValue::Integer(-1), "0..=100"),
+            ("playback.volume", SettingValue::Float(70.5), "expected integer"),
+            ("playback.volume", SettingValue::String("70".into()), "expected integer"),
+            (
+                "ui.animations",
+                SettingValue::String("maybe".into()),
+                "full | lite | off",
+            ),
+            (
+                "graphics.background_dim_normal",
+                SettingValue::Integer(101),
+                "0..=100",
+            ),
+            (
+                "graphics.background_dim_normal",
+                SettingValue::Integer(-1),
+                "0..=100",
+            ),
+            (
+                "graphics.background_dim_stage",
+                SettingValue::Integer(101),
+                "0..=100",
+            ),
+            (
+                "graphics.background_fit",
+                SettingValue::String("tile".into()),
+                "cover | contain | stretch | center",
+            ),
+            (
+                "graphics.spectrum_style",
+                SettingValue::String("spiral".into()),
+                "caps | bars | mirror | dots | blocks | wave | vector | rings",
+            ),
+            (
+                "lyrics.lyric_frame_divisor",
+                SettingValue::Integer(9),
+                "1..=8",
+            ),
+            (
+                "lyrics.font_size",
+                SettingValue::String("huge".into()),
+                "small | medium | large",
+            ),
+            (
+                "providers.netease.quality",
+                SettingValue::String("ultra".into()),
+                "standard | higher | exhigh | lossless | hires | jyeffect | vivid | sky | dolby | jymaster",
+            ),
+            (
+                "providers.netease.cache.max_size_mb",
+                SettingValue::Integer(63),
+                "64..=65536",
+            ),
+            (
+                "providers.netease.cache.max_age_days",
+                SettingValue::Integer(0),
+                "1..=3650",
+            ),
+            (
+                "providers.netease.download.transcode",
+                SettingValue::String("flac".into()),
+                "original | aac",
+            ),
+            ("theme", SettingValue::String(String::new()), "must not be empty"),
+            ("lang", SettingValue::String("fr".into()), "cn | en"),
+            ("bad key", SettingValue::Bool(true), "invalid setting key"),
+            ("ui..mouse", SettingValue::Bool(true), "invalid setting key"),
+        ];
+        for (key, value, needle) in cases {
+            let err = write_setting_to_file(&path, key, value.clone()).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{key}: {err}");
+            assert!(err.to_string().contains(needle), "{key}: {err}");
+            assert_eq!(
+                fs::read_to_string(&path).unwrap(),
+                original,
+                "{key} must not touch the file"
+            );
+        }
+
+        // Dim now accepts any percent in 0..=100 through the generic writer
+        // (30 and 60 used to be rejected by the old fixed-step allow-list).
+        write_setting_to_file(&path, "graphics.background_dim_normal", 30).unwrap();
+        write_setting_to_file(&path, "graphics.background_dim_stage", 60).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        let parsed = parse_str(&text, "config.toml").unwrap();
+        assert_eq!(parsed.config.graphics.background_dim_normal, 30);
+        assert_eq!(parsed.config.graphics.background_dim_stage, 60);
+
+        // Legacy spellings are accepted by the generic writer too.
+        write_setting_to_file(&path, "ui.animations", "auto").unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("volume = 70 # vol"), "{text}");
+        assert!(text.contains("animations = \"auto\""), "{text}");
+        assert_eq!(
+            parse_str(&text, "config.toml").unwrap().config.ui.animations,
+            AnimationMode::Full
+        );
+
+        // Corrupt existing TOML is rejected without overwriting.
+        let broken = "not = [valid\n";
+        fs::write(&path, broken).unwrap();
+        let err = write_setting_to_file(&path, "playback.volume", 50).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(fs::read_to_string(&path).unwrap(), broken);
+
+        // Non-table existing parent is rejected without overwriting.
+        let bad_table = "[ui]\nmouse = true\n";
+        fs::write(&path, bad_table).unwrap();
+        write_setting_to_file(&path, "ui.animations", "lite").unwrap();
+        let good = fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            parse_str(&good, "config.toml").unwrap().config.ui.animations,
+            AnimationMode::Lite
+        );
+        fs::write(&path, "ui = 1\n").unwrap();
+        let err = write_setting_to_file(&path, "ui.mouse", false).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "ui = 1\n");
+    }
+
+
+    #[test]
+    fn write_setting_generic_covers_theme_lang_ui_and_lyrics_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(dir.path());
+        write_setting_to_paths(&paths, "theme", "auto").unwrap();
+        write_setting_to_paths(&paths, "lang", "en").unwrap();
+        write_setting_to_paths(&paths, "ui.mouse", false).unwrap();
+        write_setting_to_paths(&paths, "ui.show_help_hints", false).unwrap();
+        write_setting_to_paths(&paths, "ui.lyrics_follow", false).unwrap();
+        write_setting_to_paths(&paths, "ui.animations", "full").unwrap();
+        write_setting_to_paths(&paths, "lyrics.enabled", false).unwrap();
+        write_setting_to_paths(&paths, "lyrics.word_lyrics", false).unwrap();
+        write_setting_to_paths(&paths, "lyrics.translation", false).unwrap();
+        write_setting_to_paths(&paths, "lyrics.offset_ms", -50).unwrap();
+        write_setting_to_paths(&paths, "lyrics.lyric_frame_divisor", 3).unwrap();
+        write_setting_to_paths(&paths, "lyrics.font_size", "large").unwrap();
+        write_lyrics_font_size_to_paths(&paths, LyricFontSize::Large).unwrap();
+        write_setting_to_paths(&paths, "playback.mix_queue", false).unwrap();
+        write_setting_to_paths(&paths, "playback.prefetch_next", false).unwrap();
+        write_setting_to_paths(&paths, "playback.resume", false).unwrap();
+        write_setting_to_paths(&paths, "playback.gapless", false).unwrap();
+        write_setting_to_paths(&paths, "playback.preload", false).unwrap();
+        write_setting_to_paths(&paths, "playback.replaygain", "track").unwrap();
+        write_setting_to_paths(&paths, "playback.prefetch_next", false).unwrap();
+        write_setting_to_paths(&paths, "graphics.background_normal", "xing").unwrap();
+        write_setting_to_paths(&paths, "graphics.background_stage", "star").unwrap();
+        write_setting_to_paths(&paths, "graphics.background_dim_normal", 25).unwrap();
+        write_setting_to_paths(&paths, "graphics.background_dim_stage", 35).unwrap();
+        write_setting_to_paths(&paths, "graphics.background_fit", "center").unwrap();
+        write_setting_to_paths(&paths, "graphics.spectrum_style", "vector").unwrap();
+        write_setting_to_paths(&paths, "graphics.spectrum_bands", 16).unwrap();
+        write_setting_to_paths(&paths, "graphics.spectrum_rows", 4).unwrap();
+        write_setting_to_paths(&paths, "graphics.spectrum_smoothing", 0.8).unwrap();
+        write_setting_to_paths(&paths, "graphics.spectrum_fps", 15).unwrap();
+        write_setting_to_paths(&paths, "graphics.spectrum_peaks", false).unwrap();
+        write_setting_to_paths(&paths, "graphics.spectrum_mirror", true).unwrap();
+        write_setting_to_paths(&paths, "graphics.spectrum", false).unwrap();
+        write_setting_to_paths(&paths, "ui.animations", "off").unwrap();
+        write_setting_to_paths(&paths, "providers.netease.enabled", true).unwrap();
+        write_setting_to_paths(&paths, "providers.netease.quality", "vivid").unwrap();
+        write_setting_to_paths(&paths, "providers.netease.cache.directory", "~/c").unwrap();
+        write_setting_to_paths(&paths, "providers.netease.cache.max_size_mb", 1024_u32).unwrap();
+        write_setting_to_paths(&paths, "providers.netease.cache.max_age_days", 7_u32).unwrap();
+        write_setting_to_paths(&paths, "providers.netease.cache.clean_on_startup", false).unwrap();
+        write_setting_to_paths(&paths, "providers.netease.download.directory", "~/d").unwrap();
+        write_setting_to_paths(&paths, "providers.netease.download.transcode", "original").unwrap();
+        write_setting_to_paths(&paths, "providers.netease.download.add_to_library", true).unwrap();
+
+        let text = fs::read_to_string(paths.config_file()).unwrap();
+        let parsed = parse_str(&text, "config.toml").unwrap();
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+        let c = parsed.config;
+        assert_eq!(c.theme, "auto");
+        assert_eq!(c.lang, Lang::En);
+        assert!(!c.ui.mouse);
+        assert!(!c.ui.show_help_hints);
+        assert!(!c.ui.lyrics_follow);
+        assert_eq!(c.ui.animations, AnimationMode::Off);
+        assert!(!c.lyrics.enabled);
+        assert!(!c.lyrics.word_lyrics);
+        assert!(!c.lyrics.translation);
+        assert_eq!(c.lyrics.offset_ms, -50);
+        assert_eq!(c.lyrics.lyric_frame_divisor, 3);
+        assert_eq!(c.lyrics.font_size, LyricFontSize::Large);
+        assert!(!c.playback.mix_queue);
+        assert!(!c.playback.prefetch_next);
+        assert!(!c.playback.resume);
+        assert!(!c.playback.gapless);
+        assert!(!c.playback.preload);
+        assert_eq!(c.playback.replaygain, ReplayGain::Track);
+        assert_eq!(c.graphics.background_normal, BackgroundNormal::Xing);
+        assert_eq!(c.graphics.background_stage, BackgroundStage::Star);
+        assert_eq!(c.graphics.background_dim_normal, 25);
+        assert_eq!(c.graphics.background_dim_stage, 35);
+        assert_eq!(c.graphics.background_fit, BackgroundFit::Center);
+        assert_eq!(c.graphics.spectrum_style, SpectrumStyle::Vector);
+        assert_eq!(c.graphics.spectrum_bands, 16);
+        assert_eq!(c.graphics.spectrum_rows, 4);
+        assert_eq!(c.graphics.spectrum_smoothing, 0.8);
+        assert_eq!(c.graphics.spectrum_fps, 15);
+        assert!(!c.graphics.spectrum_peaks);
+        assert!(c.graphics.spectrum_mirror);
+        assert!(!c.graphics.spectrum);
+        assert!(c.providers.netease.enabled);
+        assert_eq!(c.providers.netease.quality, NeteaseQuality::Vivid);
+        assert_eq!(c.providers.netease.cache.directory, "~/c");
+        assert_eq!(c.providers.netease.cache.max_size_mb, 1024);
+        assert_eq!(c.providers.netease.cache.max_age_days, 7);
+        assert!(!c.providers.netease.cache.clean_on_startup);
+        assert_eq!(c.providers.netease.download.directory, "~/d");
+        assert_eq!(c.providers.netease.download.transcode, DownloadTranscode::Original);
+        assert!(c.providers.netease.download.add_to_library);
+
+        // Result is still a valid default-like config document.
+        let reparsed = parse_str(&text, "config.toml").unwrap();
+        assert_eq!(reparsed.config, c);
+        assert!(!text.contains(".tmp"));
+    }
+
+    #[test]
+    fn typed_write_helpers_cover_settings_page_and_preserve_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(dir.path());
+        fs::create_dir_all(paths.config_file().parent().unwrap()).unwrap();
+        let original = r#"# settings fixture
+theme = "paper" # keep theme
+
+[playback]
+default_mode = "seq" # keep mode
+volume = 70 # keep volume
+gapless = true # keep gapless
+preload = true # keep preload
+prefetch_next = true # keep prefetch
+mix_queue = true # keep mix
+replaygain = "off" # keep replaygain
+resume = true # keep resume
+
+[graphics]
+spectrum = true # keep spectrum
+spectrum_style = "caps" # keep style
+spectrum_bands = 32 # keep bands
+spectrum_rows = 7 # keep rows
+spectrum_smoothing = 0.5 # keep smoothing
+spectrum_fps = 30 # keep fps
+spectrum_peaks = true # keep peaks
+spectrum_mirror = false # keep mirror
+background_normal = "yun" # keep normal
+background_stage = "spot" # keep stage
+background_dim_normal = 35 # keep dimnormal
+background_dim_stage = 50 # keep dimstage
+background_fit = "cover" # keep fit
+
+[lyrics]
+offset_ms = 0 # keep offset
+lyric_frame_divisor = 2 # keep divisor
+
+[ui]
+animations = "full" # keep anim
+progress_style = "scale" # keep progress
+time_format = "auto" # keep time
+
+[providers.netease]
+enabled = false # keep enabled
+quality = "hires" # keep quality
+
+[providers.netease.cache]
+directory = "~/Music/ymp/cache" # keep cdir
+max_size_mb = 2048 # keep msize
+max_age_days = 30 # keep mage
+clean_on_startup = true # keep clean
+
+[providers.netease.download]
+directory = "~/Music/ymp/downloads" # keep ddir
+transcode = "original" # keep transcode
+add_to_library = false # keep addlib
+"#;
+        fs::write(paths.config_file(), original).unwrap();
+
+        write_animations_to_paths(&paths, AnimationMode::Lite).unwrap();
+        write_progress_style_to_paths(&paths, ProgressStyle::Bar).unwrap();
+        write_time_format_to_paths(&paths, TimeFormat::MmSs).unwrap();
+        write_background_normal_to_paths(&paths, BackgroundNormal::Shan).unwrap();
+        write_background_stage_to_paths(&paths, BackgroundStage::Aurora).unwrap();
+        write_background_dim_normal_to_paths(&paths, 45).unwrap();
+        write_background_dim_stage_to_paths(&paths, 62).unwrap();
+        write_background_fit_to_paths(&paths, BackgroundFit::Contain).unwrap();
+        write_spectrum_style_to_paths(&paths, SpectrumStyle::Blocks).unwrap();
+        write_spectrum_bands_to_paths(&paths, 48).unwrap();
+        write_spectrum_rows_to_paths(&paths, 8).unwrap();
+        write_spectrum_smoothing_to_paths(&paths, 0.2).unwrap();
+        write_spectrum_fps_to_paths(&paths, 60).unwrap();
+        write_spectrum_peaks_to_paths(&paths, false).unwrap();
+        write_spectrum_mirror_to_paths(&paths, true).unwrap();
+        write_spectrum_enabled_to_paths(&paths, false).unwrap();
+        write_lyrics_offset_to_paths(&paths, 50).unwrap();
+        write_lyric_frame_divisor_to_paths(&paths, 3).unwrap();
+        write_netease_enabled_to_paths(&paths, true).unwrap();
+        write_netease_quality_to_paths(&paths, NeteaseQuality::Jymaster).unwrap();
+        write_netease_cache_dir_to_paths(&paths, "~/Music/cache2").unwrap();
+        write_netease_cache_max_size_mb_to_paths(&paths, 4096).unwrap();
+        write_netease_cache_max_age_days_to_paths(&paths, 90).unwrap();
+        write_netease_cache_clean_on_startup_to_paths(&paths, false).unwrap();
+        write_netease_download_dir_to_paths(&paths, "~/Music/dl2").unwrap();
+        write_netease_download_transcode_to_paths(&paths, DownloadTranscode::Aac).unwrap();
+        write_netease_download_add_to_library_to_paths(&paths, true).unwrap();
+        write_playback_default_mode_to_paths(&paths, Preset::Shuffle).unwrap();
+        write_playback_volume_to_paths(&paths, 60).unwrap();
+        write_playback_gapless_to_paths(&paths, false).unwrap();
+        write_playback_preload_to_paths(&paths, false).unwrap();
+        write_playback_prefetch_next_to_paths(&paths, false).unwrap();
+        write_playback_mix_queue_to_paths(&paths, false).unwrap();
+        write_playback_replaygain_to_paths(&paths, ReplayGain::Album).unwrap();
+        write_playback_resume_to_paths(&paths, false).unwrap();
+
+        let text = fs::read_to_string(paths.config_file()).unwrap();
+        let parsed = parse_str(&text, "config.toml").unwrap();
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+        let c = parsed.config;
+        assert_eq!(c.ui.animations, AnimationMode::Lite);
+        assert_eq!(c.ui.progress_style, ProgressStyle::Bar);
+        assert_eq!(c.ui.time_format, TimeFormat::MmSs);
+        assert_eq!(c.graphics.background_normal, BackgroundNormal::Shan);
+        assert_eq!(c.graphics.background_stage, BackgroundStage::Aurora);
+        assert_eq!(c.graphics.background_dim_normal, 45);
+        assert_eq!(c.graphics.background_dim_stage, 62);
+        assert_eq!(c.graphics.background_fit, BackgroundFit::Contain);
+        assert_eq!(c.graphics.spectrum_style, SpectrumStyle::Blocks);
+        assert_eq!(c.graphics.spectrum_bands, 48);
+        assert_eq!(c.graphics.spectrum_rows, 8);
+        assert_eq!(c.graphics.spectrum_smoothing, 0.2);
+        assert_eq!(c.graphics.spectrum_fps, 60);
+        assert!(!c.graphics.spectrum_peaks);
+        assert!(c.graphics.spectrum_mirror);
+        assert!(!c.graphics.spectrum);
+        assert_eq!(c.lyrics.offset_ms, 50);
+        assert_eq!(c.lyrics.lyric_frame_divisor, 3);
+        assert!(c.providers.netease.enabled);
+        assert_eq!(c.providers.netease.quality, NeteaseQuality::Jymaster);
+        assert_eq!(c.providers.netease.cache.directory, "~/Music/cache2");
+        assert_eq!(c.providers.netease.cache.max_size_mb, 4096);
+        assert_eq!(c.providers.netease.cache.max_age_days, 90);
+        assert!(!c.providers.netease.cache.clean_on_startup);
+        assert_eq!(c.providers.netease.download.directory, "~/Music/dl2");
+        assert_eq!(c.providers.netease.download.transcode, DownloadTranscode::Aac);
+        assert!(c.providers.netease.download.add_to_library);
+        assert_eq!(c.playback.default_mode, Preset::Shuffle);
+        assert_eq!(c.playback.volume, 60);
+        assert!(!c.playback.gapless);
+        assert!(!c.playback.preload);
+        assert!(!c.playback.prefetch_next);
+        assert!(!c.playback.mix_queue);
+        assert_eq!(c.playback.replaygain, ReplayGain::Album);
+        assert!(!c.playback.resume);
+        assert_eq!(c.theme, "paper");
+
+        for needle in [
+            "# settings fixture",
+            "theme = \"paper\" # keep theme",
+            "default_mode = \"shuffle\" # keep mode",
+            "volume = 60 # keep volume",
+            "gapless = false # keep gapless",
+            "preload = false # keep preload",
+            "prefetch_next = false # keep prefetch",
+            "mix_queue = false # keep mix",
+            "replaygain = \"album\" # keep replaygain",
+            "resume = false # keep resume",
+            "spectrum = false # keep spectrum",
+            "spectrum_style = \"blocks\" # keep style",
+            "spectrum_bands = 48 # keep bands",
+            "spectrum_rows = 8 # keep rows",
+            "spectrum_smoothing = 0.2 # keep smoothing",
+            "spectrum_fps = 60 # keep fps",
+            "spectrum_peaks = false # keep peaks",
+            "spectrum_mirror = true # keep mirror",
+            "background_normal = \"shan\" # keep normal",
+            "background_stage = \"aurora\" # keep stage",
+            "background_dim_normal = 45 # keep dimnormal",
+            "background_dim_stage = 62 # keep dimstage",
+            "background_fit = \"contain\" # keep fit",
+            "offset_ms = 50 # keep offset",
+            "lyric_frame_divisor = 3 # keep divisor",
+            "animations = \"lite\" # keep anim",
+            "progress_style = \"bar\" # keep progress",
+            "time_format = \"mm:ss\" # keep time",
+            "enabled = true # keep enabled",
+            "quality = \"jymaster\" # keep quality",
+            "directory = \"~/Music/cache2\" # keep cdir",
+            "max_size_mb = 4096 # keep msize",
+            "max_age_days = 90 # keep mage",
+            "clean_on_startup = false # keep clean",
+            "directory = \"~/Music/dl2\" # keep ddir",
+            "transcode = \"aac\" # keep transcode",
+            "add_to_library = true # keep addlib",
+        ] {
+            assert!(text.contains(needle), "missing {needle:?} in:\n{text}");
+        }
+        // Section order is preserved.
+        let pb = text.find("[playback]").unwrap();
+        let gfx = text.find("[graphics]").unwrap();
+        let lyr = text.find("[lyrics]").unwrap();
+        let ui = text.find("[ui]").unwrap();
+        let net = text.find("[providers.netease]").unwrap();
+        let cache = text.find("[providers.netease.cache]").unwrap();
+        let dl = text.find("[providers.netease.download]").unwrap();
+        assert!(pb < gfx && gfx < lyr && lyr < ui && ui < net && net < cache && cache < dl, "{text}");
+
+        // Out-of-range values are rejected and leave the file untouched.
+        let before = fs::read_to_string(paths.config_file()).unwrap();
+        let errors = [
+            write_background_dim_normal_to_paths(&paths, 101).unwrap_err(),
+            write_background_dim_stage_to_paths(&paths, 101).unwrap_err(),
+            write_spectrum_bands_to_paths(&paths, 15).unwrap_err(),
+            write_spectrum_rows_to_paths(&paths, 9).unwrap_err(),
+            write_spectrum_smoothing_to_paths(&paths, 0.96).unwrap_err(),
+            write_spectrum_fps_to_paths(&paths, 61).unwrap_err(),
+            write_lyrics_offset_to_paths(&paths, 5001).unwrap_err(),
+            write_lyric_frame_divisor_to_paths(&paths, 0).unwrap_err(),
+            write_netease_cache_max_size_mb_to_paths(&paths, 63).unwrap_err(),
+            write_netease_cache_max_age_days_to_paths(&paths, 3651).unwrap_err(),
+            write_playback_volume_to_paths(&paths, 101).unwrap_err(),
+        ];
+        for err in &errors {
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{err}");
+        }
+        assert_eq!(fs::read_to_string(paths.config_file()).unwrap(), before);
+
+        // Writing the current value again leaves the file byte-for-byte untouched.
+        write_animations_to_paths(&paths, AnimationMode::Lite).unwrap();
+        assert_eq!(fs::read_to_string(paths.config_file()).unwrap(), before);
+    }
+
+
+    #[test]
+    fn custom_background_slot_defaults_and_old_configs_keep_working() {
+        let c = Config::default();
+        assert_eq!(c.graphics.background_normal_image, "");
+        assert_eq!(c.graphics.background_stage_image, "");
+        assert_eq!(c.graphics.background_normal_fit, BackgroundFit::Cover);
+        assert_eq!(c.graphics.background_stage_fit, BackgroundFit::Cover);
+        assert_eq!(c.graphics.background_normal_scale, 1.0);
+        assert_eq!(c.graphics.background_stage_scale, 1.0);
+        assert_eq!(c.graphics.background_normal_x, 0.0);
+        assert_eq!(c.graphics.background_stage_x, 0.0);
+        assert_eq!(c.graphics.background_normal_y, 0.0);
+        assert_eq!(c.graphics.background_stage_y, 0.0);
+
+        // The printed default config documents every new key and still parses
+        // back to Config::default().
+        for needle in [
+            "background_normal_image = \"\"",
+            "background_stage_image = \"\"",
+            "background_normal_fit = \"cover\"",
+            "background_stage_fit = \"cover\"",
+            "background_normal_scale = 1.0",
+            "background_stage_scale = 1.0",
+            "background_normal_x = 0.0",
+            "background_stage_x = 0.0",
+            "background_normal_y = 0.0",
+            "background_stage_y = 0.0",
+        ] {
+            assert!(
+                DEFAULT_CONFIG_TOML.contains(needle),
+                "default config missing {needle:?}"
+            );
+        }
+
+        // An old config without any custom-slot key keeps the defaults and
+        // emits no warnings.
+        let old = parse_str(
+            "[graphics]\nbackground_normal = \"shan\"\nbackground_fit = \"contain\"\n",
+            "old.toml",
+        )
+        .unwrap();
+        assert!(old.warnings.is_empty(), "{:?}", old.warnings);
+        assert_eq!(old.config.graphics.background_normal, BackgroundNormal::Shan);
+        assert_eq!(old.config.graphics.background_normal_image, "");
+        assert_eq!(old.config.graphics.background_normal_scale, 1.0);
+        assert_eq!(old.config.graphics.background_stage_y, 0.0);
+    }
+
+    #[test]
+    fn custom_background_slot_keys_parse_and_validate() {
+        let parsed = parse_str(
+            r#"
+[graphics]
+background_normal_image = "city-night.png"
+background_stage_image = "aurora_WEBP.webp"
+background_normal_fit = "contain"
+background_stage_fit = "stretch"
+background_normal_scale = 1.5
+background_stage_scale = 10
+background_normal_x = -100
+background_stage_x = 100.0
+background_normal_y = 12.5
+background_stage_y = -7.5
+"#,
+            "custom.toml",
+        )
+        .unwrap();
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+        let g = parsed.config.graphics;
+        assert_eq!(g.background_normal_image, "city-night.png");
+        assert_eq!(g.background_stage_image, "aurora_WEBP.webp");
+        assert_eq!(g.background_normal_fit, BackgroundFit::Contain);
+        assert_eq!(g.background_stage_fit, BackgroundFit::Stretch);
+        assert_eq!(g.background_normal_scale, 1.5);
+        assert_eq!(g.background_stage_scale, 10.0);
+        assert_eq!(g.background_normal_x, -100.0);
+        assert_eq!(g.background_stage_x, 100.0);
+        assert_eq!(g.background_normal_y, 12.5);
+        assert_eq!(g.background_stage_y, -7.5);
+
+        // Every image name extension is accepted case-insensitively.
+        for name in ["a.png", "b.jpg", "c.jpeg", "d.webp", "e.PNG"] {
+            assert!(validate_background_image_name(name).is_ok(), "{name}");
+            let ok = parse_str(
+                &format!("[graphics]\nbackground_normal_image = \"{name}\"\n"),
+                "ok.toml",
+            );
+            assert!(ok.is_ok(), "{name}: {ok:?}");
+        }
+        assert!(validate_background_image_name("").is_ok());
+
+        let bad_names = [
+            ("dir/city.png", "path separators"),
+            ("dir\\\\city.png", "path separators"),
+            ("/tmp/city.png", "path separators"),
+            ("../city.png", "path separators"),
+            ("..", ""),
+            (".", ""),
+            (".hidden.png", "hidden"),
+            ("notes.txt", ".png, .jpg, .jpeg or .webp"),
+            ("city.png.exe", ".png, .jpg, .jpeg or .webp"),
+            ("noext", ".png, .jpg, .jpeg or .webp"),
+            (".png", "hidden"),
+        ];
+        for (name, needle) in bad_names {
+            let err = validate_background_image_name(name).unwrap_err();
+            assert!(err.contains(needle), "{name}: {err}");
+            let probe = format!(
+                "[graphics]\nbackground_normal_image = \"{}\"\n",
+                name.replace('\\', "\\\\")
+            );
+            let parsed = parse_str(&probe, "bad.toml").unwrap_err();
+            assert_eq!(parsed.key.as_deref(), Some("graphics.background_normal_image"), "{name}");
+            assert!(parsed.message.contains("invalid background image name"), "{name}: {}", parsed.message);
+        }
+        // A 121-character file name is rejected.
+        let long = format!("{}.png", "a".repeat(118));
+        assert!(validate_background_image_name(&long).unwrap_err().contains("too long"));
+
+        // Ranges and types.
+        let wide = parse_str(
+            "[graphics]\nbackground_normal_image = \"wide.png\"\nbackground_stage_fit = \"contain\"\nbackground_normal_scale = 0.1\nbackground_stage_scale = 10.0\nbackground_normal_x = -100.0\nbackground_stage_x = 100.0\nbackground_normal_y = -100.0\nbackground_stage_y = 100.0\n",
+            "edge.toml",
+        )
+        .unwrap();
+        assert!(wide.warnings.is_empty());
+        assert_eq!(wide.config.graphics.background_normal_scale, 0.1);
+        assert_eq!(wide.config.graphics.background_stage_scale, 10.0);
+
+        let bad_values: Vec<(&str, &str)> = vec![
+            ("[graphics]\nbackground_normal_scale = 0.05\n", "graphics.background_normal_scale"),
+            ("[graphics]\nbackground_normal_scale = 10.1\n", "graphics.background_normal_scale"),
+            ("[graphics]\nbackground_stage_scale = 0\n", "graphics.background_stage_scale"),
+            ("[graphics]\nbackground_normal_x = -100.5\n", "graphics.background_normal_x"),
+            ("[graphics]\nbackground_stage_x = 101\n", "graphics.background_stage_x"),
+            ("[graphics]\nbackground_normal_y = 100.1\n", "graphics.background_normal_y"),
+            ("[graphics]\nbackground_stage_y = -101\n", "graphics.background_stage_y"),
+            ("[graphics]\nbackground_normal_y = \"10\"\n", "graphics.background_normal_y"),
+            ("[graphics]\nbackground_normal_image = 7\n", "graphics.background_normal_image"),
+            ("[graphics]\nbackground_normal_fit = \"tile\"\n", "graphics.background_normal_fit"),
+            ("[graphics]\nbackground_stage_fit = \"fill\"\n", "graphics.background_stage_fit"),
+        ];
+        for (text, key) in bad_values {
+            let err = parse_str(text, "bad.toml").unwrap_err();
+            assert_eq!(err.key.as_deref(), Some(key), "{text}: {}", err.message);
+        }
+    }
+
+    #[test]
+    fn custom_background_slot_write_back_preserves_comments_and_validates() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(dir.path());
+        fs::create_dir_all(paths.config_file().parent().unwrap()).unwrap();
+        let original = "# keep header\n[graphics]\n# keep comment\nbackground_normal = \"yun\" # keep normal\nbackground_fit = \"cover\" # keep fit\n";
+        fs::write(paths.config_file(), original).unwrap();
+
+        write_background_normal_image_to_paths(&paths, "city night.png").unwrap();
+        write_background_stage_image_to_paths(&paths, "stage.webp").unwrap();
+        write_setting_to_paths(&paths, "graphics.background_normal_fit", "contain").unwrap();
+        write_setting_to_paths(&paths, "graphics.background_stage_fit", "stretch").unwrap();
+        write_setting_to_paths(&paths, "graphics.background_normal_scale", 1.5_f32).unwrap();
+        write_setting_to_paths(&paths, "graphics.background_stage_scale", 2.5_f32).unwrap();
+        write_setting_to_paths(&paths, "graphics.background_normal_x", -25.0_f32).unwrap();
+        write_setting_to_paths(&paths, "graphics.background_stage_x", 35.0_f32).unwrap();
+        write_setting_to_paths(&paths, "graphics.background_normal_y", 15.0_f32).unwrap();
+        write_setting_to_paths(&paths, "graphics.background_stage_y", -45.0_f32).unwrap();
+
+        let text = fs::read_to_string(paths.config_file()).unwrap();
+        for needle in [
+            "# keep header",
+            "# keep comment",
+            "background_normal = \"yun\" # keep normal",
+            "background_fit = \"cover\" # keep fit",
+            "background_normal_image = \"city night.png\"",
+            "background_stage_image = \"stage.webp\"",
+            "background_normal_fit = \"contain\"",
+            "background_stage_fit = \"stretch\"",
+            "background_normal_scale = 1.5",
+            "background_stage_scale = 2.5",
+            "background_normal_x = -25.0",
+            "background_stage_x = 35.0",
+            "background_normal_y = 15.0",
+            "background_stage_y = -45.0",
+        ] {
+            assert!(text.contains(needle), "missing {needle:?} in:\n{text}");
+        }
+        let parsed = parse_str(&text, "config.toml").unwrap();
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+        let g = parsed.config.graphics;
+        assert_eq!(g.background_normal_image, "city night.png");
+        assert_eq!(g.background_stage_image, "stage.webp");
+        assert_eq!(g.background_normal_fit, BackgroundFit::Contain);
+        assert_eq!(g.background_stage_fit, BackgroundFit::Stretch);
+        assert_eq!(g.background_normal_scale, 1.5);
+        assert_eq!(g.background_stage_scale, 2.5);
+        assert_eq!(g.background_normal_x, -25.0);
+        assert_eq!(g.background_stage_x, 35.0);
+        assert_eq!(g.background_normal_y, 15.0);
+        assert_eq!(g.background_stage_y, -45.0);
+
+        // Invalid writes are rejected through the shared schema and never touch
+        // the file; clearing an image name back to "" is allowed.
+        let before = fs::read_to_string(paths.config_file()).unwrap();
+        let cases: Vec<(&str, SettingValue, &str)> = vec![
+            ("graphics.background_normal_image", SettingValue::String("dir/x.png".into()), "path separators"),
+            ("graphics.background_stage_image", SettingValue::String("../x.png".into()), "path separators"),
+            ("graphics.background_normal_image", SettingValue::String("x.exe".into()), ".png, .jpg, .jpeg or .webp"),
+            ("graphics.background_normal_image", SettingValue::Integer(1), "expected string"),
+            ("graphics.background_normal_scale", SettingValue::Float(0.0), "0.1..=10"),
+            ("graphics.background_stage_scale", SettingValue::Float(10.5), "0.1..=10"),
+            ("graphics.background_normal_x", SettingValue::Float(-101.0), "-100..=100"),
+            ("graphics.background_stage_y", SettingValue::Float(100.5), "-100..=100"),
+            ("graphics.background_normal_fit", SettingValue::String("tile".into()), "cover | contain | stretch | center"),
+            ("graphics.background_stage_fit", SettingValue::String("fill".into()), "cover | contain | stretch | center"),
+        ];
+        for (key, value, needle) in cases {
+            let err = write_setting_to_file(&paths.config_toml, key, value).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{key}: {err}");
+            assert!(err.to_string().contains(needle), "{key}: {err}");
+            assert_eq!(fs::read_to_string(paths.config_file()).unwrap(), before, "{key}");
+        }
+        write_background_normal_image_to_paths(&paths, "").unwrap();
+        write_background_stage_image_to_paths(&paths, "").unwrap();
+        let cleared = parse_str(&fs::read_to_string(paths.config_file()).unwrap(), "config.toml").unwrap();
+        assert_eq!(cleared.config.graphics.background_normal_image, "");
+        assert_eq!(cleared.config.graphics.background_stage_image, "");
+    }
+
+    #[test]
+    fn equalizer_config_defaults_toml_and_parsing() {
+        // Defaults: disabled, flat, 0 dB preamp and bands.
+        let c = Config::default();
+        assert!(!c.audio.equalizer_enabled);
+        assert_eq!(c.audio.equalizer_preset, EqualizerPreset::Flat);
+        assert_eq!(c.audio.equalizer_preamp_db, 0.0);
+        assert_eq!(c.audio.equalizer_bands_db, [0.0; 10]);
+        assert_eq!(c.audio.equalizer_bands(), [0.0; 10]);
+        assert_eq!(c.audio.equalizer(), EqualizerSettings::default());
+        assert!(EqualizerSettings::from_config(&c).is_bypass());
+        assert_eq!(
+            EQ_BANDS_HZ,
+            [31, 62, 125, 250, 500, 1_000, 2_000, 4_000, 8_000, 16_000]
+        );
+        assert_eq!(EQ_BAND_KEYS.len(), 10);
+        assert_eq!(EQ_GAIN_MIN_DB, -12.0);
+        assert_eq!(EQ_GAIN_MAX_DB, 12.0);
+
+        // Default TOML documents every equalizer key with Chinese comments and
+        // still parses back to defaults (no warnings).
+        for needle in [
+            "equalizer_enabled = false",
+            "# 均衡器开关（默认关闭；仅设置页可调）",
+            "equalizer_preset = \"flat\"",
+            "# flat | pop | rock | jazz | classical | bass | treble | vocal | custom",
+            "equalizer_preamp_db = 0.0",
+            "-12.0..=12.0 dB",
+            "equalizer_band_31 = 0.0",
+            "equalizer_band_62 = 0.0",
+            "equalizer_band_125 = 0.0",
+            "equalizer_band_250 = 0.0",
+            "equalizer_band_500 = 0.0",
+            "equalizer_band_1000 = 0.0",
+            "equalizer_band_2000 = 0.0",
+            "equalizer_band_4000 = 0.0",
+            "equalizer_band_8000 = 0.0",
+            "equalizer_band_16000 = 0.0",
+        ] {
+            assert!(
+                DEFAULT_CONFIG_TOML.contains(needle),
+                "default config missing {needle:?}"
+            );
+        }
+        let parsed_default = parse_str(DEFAULT_CONFIG_TOML, "default.toml").unwrap();
+        assert!(
+            parsed_default.warnings.is_empty(),
+            "{:?}",
+            parsed_default.warnings
+        );
+        assert_eq!(parsed_default.config, Config::default());
+
+        // An old config without equalizer keys keeps defaults and zero warnings.
+        let old = parse_str(
+            "[audio]\ndevice = \"USB DAC\"\noutput_buffer_ms = 200\n",
+            "old.toml",
+        )
+        .unwrap();
+        assert!(old.warnings.is_empty(), "{:?}", old.warnings);
+        assert_eq!(old.config.audio.device, "USB DAC");
+        assert_eq!(old.config.audio.equalizer(), EqualizerSettings::default());
+
+        // Every equalizer key parses; integers are accepted for float fields.
+        let parsed = parse_str(
+            r#"
+[audio]
+equalizer_enabled = true
+equalizer_preset = "rock"
+equalizer_preamp_db = -3.5
+equalizer_band_31 = 4.0
+equalizer_band_62 = 3
+equalizer_band_125 = -1.25
+equalizer_band_250 = 0.0
+equalizer_band_500 = 2.5
+equalizer_band_1000 = -6.0
+equalizer_band_2000 = 5.5
+equalizer_band_4000 = -2.0
+equalizer_band_8000 = 1.25
+equalizer_band_16000 = 6.0
+"#,
+            "eq.toml",
+        )
+        .unwrap();
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+        let eq = parsed.config.audio.equalizer();
+        assert!(eq.enabled);
+        assert_eq!(eq.preset, EqualizerPreset::Rock);
+        assert_eq!(eq.preamp_db, -3.5);
+        assert_eq!(
+            eq.bands_db,
+            [4.0, 3.0, -1.25, 0.0, 2.5, -6.0, 5.5, -2.0, 1.25, 6.0]
+        );
+        assert!(!eq.is_bypass());
+        assert_eq!(parsed.config.audio.equalizer_bands(), eq.bands_db);
+        assert_eq!(EqualizerSettings::from_config(&parsed.config), eq);
+
+        // Enabled but flat (0 dB preamp + 0 dB bands) is still bypass.
+        let flat_enabled = parse_str("[audio]\nequalizer_enabled = true\n", "flat.toml").unwrap();
+        assert!(flat_enabled.config.audio.equalizer().is_bypass());
+        // Non-zero preamp alone is not bypass.
+        let preamp_only = parse_str(
+            "[audio]\nequalizer_enabled = true\nequalizer_preamp_db = 1.0\n",
+            "pre.toml",
+        )
+        .unwrap();
+        assert!(!preamp_only.config.audio.equalizer().is_bypass());
+    }
+
+    #[test]
+    fn equalizer_config_rejects_invalid_values_with_key_and_line() {
+        expect_err(
+            "[audio]\nequalizer_preset = \"dance\"\n",
+            "audio.equalizer_preset",
+            "flat | pop | rock | jazz | classical | bass | treble | vocal | custom",
+            2,
+        );
+        expect_err(
+            "[audio]\nequalizer_preset = 1\n",
+            "audio.equalizer_preset",
+            "expected a string",
+            2,
+        );
+        expect_err(
+            "[audio]\nequalizer_enabled = 1\n",
+            "audio.equalizer_enabled",
+            "expected boolean",
+            2,
+        );
+        for raw in ["12.01", "-12.01", "13", "nan", "inf"] {
+            let err = parse(&format!("[audio]\nequalizer_preamp_db = {raw}\n")).unwrap_err();
+            assert_eq!(
+                err.key.as_deref(),
+                Some("audio.equalizer_preamp_db"),
+                "{raw}: {err}"
+            );
+            assert_eq!(err.line, 2, "{raw}: {err}");
+            assert!(err.message.contains("-12..=12"), "{raw}: {err}");
+            assert!(err.message.contains("out of range"), "{raw}: {err}");
+        }
+        let band_keys = [
+            "equalizer_band_31",
+            "equalizer_band_62",
+            "equalizer_band_125",
+            "equalizer_band_250",
+            "equalizer_band_500",
+            "equalizer_band_1000",
+            "equalizer_band_2000",
+            "equalizer_band_4000",
+            "equalizer_band_8000",
+            "equalizer_band_16000",
+        ];
+        for key in band_keys {
+            // Boundary values are accepted with no warnings.
+            let ok_hi = parse(&format!("[audio]\n{key} = 12.0\n")).unwrap();
+            assert!(ok_hi.warnings.is_empty(), "{key}: {:?}", ok_hi.warnings);
+            let ok_lo = parse(&format!("[audio]\n{key} = -12\n")).unwrap();
+            assert!(ok_lo.warnings.is_empty(), "{key}: {:?}", ok_lo.warnings);
+            // Out-of-range values name the exact key.
+            for raw in ["12.5", "-12.5"] {
+                expect_err(
+                    &format!("[audio]\n{key} = {raw}\n"),
+                    &format!("audio.{key}"),
+                    "-12..=12",
+                    2,
+                );
+            }
+            expect_err(
+                &format!("[audio]\n{key} = \"loud\"\n"),
+                &format!("audio.{key}"),
+                "expected a number",
+                2,
+            );
+        }
+        // Equalizer keys are recognized (not reported as unknown).
+        let parsed = parse_str(
+            "[audio]\nequalizer_band_1000 = 3.0\nequalizer_preset = \"custom\"\n",
+            "ok.toml",
+        )
+        .unwrap();
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+        assert_eq!(parsed.config.audio.equalizer_bands_db[5], 3.0);
+        assert_eq!(parsed.config.audio.equalizer_preset, EqualizerPreset::Custom);
+        // A genuinely unknown audio key still warns.
+        let unknown = parse_str("[audio]\nequalizer_band_32 = 1.0\n", "bad.toml").unwrap();
+        assert_eq!(unknown.warnings.len(), 1);
+        assert_eq!(unknown.warnings[0].key, "audio.equalizer_band_32");
+    }
+
+    #[test]
+    fn equalizer_presets_curves_and_detection() {
+        assert_eq!(
+            EqualizerPreset::allowed(),
+            "flat | pop | rock | jazz | classical | bass | treble | vocal | custom"
+        );
+        assert_eq!(EqualizerPreset::ALL.len(), 9);
+        for &preset in EqualizerPreset::ALL {
+            assert_eq!(EqualizerPreset::parse(preset.as_str()), Some(preset));
+            assert_eq!(
+                EqualizerPreset::parse(&format!(" {} ", preset.as_str())),
+                Some(preset)
+            );
+            assert_eq!(preset.to_string(), preset.as_str());
+            match preset_bands(preset) {
+                Some(curve) => {
+                    assert_ne!(preset, EqualizerPreset::Custom);
+                    assert!(
+                        curve.iter().all(|g| g.is_finite() && (-6.0..=6.0).contains(g)),
+                        "{preset:?}: {curve:?}"
+                    );
+                    assert_eq!(
+                        detect_preset(&curve),
+                        preset,
+                        "curve for {preset:?} must detect itself"
+                    );
+                }
+                None => assert_eq!(preset, EqualizerPreset::Custom),
+            }
+        }
+        assert_eq!(preset_bands(EqualizerPreset::Flat), Some([0.0; 10]));
+        assert_eq!(preset_bands(EqualizerPreset::Custom), None);
+        assert_eq!(EqualizerPreset::parse("bogus"), None);
+        assert_eq!(EqualizerPreset::parse("ROCK"), None);
+        assert_eq!(detect_preset(&[0.0; 10]), EqualizerPreset::Flat);
+
+        let mut edited = preset_bands(EqualizerPreset::Rock).unwrap();
+        edited[3] += 0.5;
+        assert_eq!(detect_preset(&edited), EqualizerPreset::Custom);
+        let custom = EqualizerSettings {
+            enabled: true,
+            preset: EqualizerPreset::Custom,
+            preamp_db: 0.0,
+            bands_db: edited,
+        };
+        assert_eq!(custom.detected_preset(), EqualizerPreset::Custom);
+
+        let rock = EqualizerSettings {
+            enabled: false,
+            preset: EqualizerPreset::Rock,
+            preamp_db: 0.0,
+            bands_db: preset_bands(EqualizerPreset::Rock).unwrap(),
+        };
+        assert!(rock.is_bypass(), "disabled is bypass regardless of bands");
+        assert_eq!(rock.detected_preset(), EqualizerPreset::Rock);
+
+        // Characteristic shapes: bass lifts lows, treble lifts highs, vocal
+        // lifts mids, rock lifts both ends.
+        let bass = preset_bands(EqualizerPreset::Bass).unwrap();
+        let treble = preset_bands(EqualizerPreset::Treble).unwrap();
+        let vocal = preset_bands(EqualizerPreset::Vocal).unwrap();
+        let rock_curve = preset_bands(EqualizerPreset::Rock).unwrap();
+        assert!(bass[0] >= 4.0 && bass[9] <= 0.0);
+        assert!(treble[9] >= 4.0 && treble[0] <= 0.0);
+        assert!(vocal[5] >= 2.0 && vocal[0] < 0.0);
+        assert!(rock_curve[0] > 0.0 && rock_curve[9] > 0.0 && rock_curve[5] <= 0.0);
+    }
+
+    #[test]
+    fn write_setting_equalizer_keys_preserve_comments_and_reject_invalid() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(dir.path());
+        fs::create_dir_all(paths.config_file().parent().unwrap()).unwrap();
+        let original = r#"# equalizer fixture
+[audio]
+device = "default" # keep device
+output_buffer_ms = 150 # keep buffer
+equalizer_enabled = false # keep enabled
+equalizer_preset = "flat" # keep preset
+equalizer_preamp_db = 0.0 # keep preamp
+equalizer_band_31 = 0.0 # keep b31
+equalizer_band_62 = 0.0 # keep b62
+equalizer_band_125 = 0.0 # keep b125
+equalizer_band_250 = 0.0 # keep b250
+equalizer_band_500 = 0.0 # keep b500
+equalizer_band_1000 = 0.0 # keep b1000
+equalizer_band_2000 = 0.0 # keep b2000
+equalizer_band_4000 = 0.0 # keep b4000
+equalizer_band_8000 = 0.0 # keep b8000
+equalizer_band_16000 = 0.0 # keep b16000
+"#;
+        fs::write(paths.config_file(), original).unwrap();
+
+        // Typed helpers and the generic writer both handle equalizer keys.
+        write_equalizer_enabled_to_paths(&paths, true).unwrap();
+        write_equalizer_preset_to_paths(&paths, EqualizerPreset::Rock).unwrap();
+        write_equalizer_preamp_db_to_paths(&paths, -3.5).unwrap();
+        write_equalizer_band_to_paths(&paths, 9, -2.5).unwrap();
+        write_setting_to_paths(&paths, "audio.equalizer_band_500", 3.0).unwrap();
+        write_setting_to_paths(&paths, "audio.equalizer_band_1000", -3.0).unwrap();
+        write_setting_to_paths(&paths, "audio.equalizer_preset", "custom").unwrap();
+
+        let text = fs::read_to_string(paths.config_file()).unwrap();
+        for needle in [
+            "# equalizer fixture",
+            "device = \"default\" # keep device",
+            "output_buffer_ms = 150 # keep buffer",
+            "equalizer_enabled = true # keep enabled",
+            "equalizer_preset = \"custom\" # keep preset",
+            "equalizer_preamp_db = -3.5 # keep preamp",
+            "equalizer_band_31 = 0.0 # keep b31",
+            "equalizer_band_500 = 3.0 # keep b500",
+            "equalizer_band_1000 = -3.0 # keep b1000",
+            "equalizer_band_16000 = -2.5 # keep b16000",
+        ] {
+            assert!(text.contains(needle), "missing {needle:?} in:\n{text}");
+        }
+        let parsed = parse_str(&text, "config.toml").unwrap();
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+        let eq = parsed.config.audio.equalizer();
+        assert!(eq.enabled);
+        assert_eq!(eq.preset, EqualizerPreset::Custom);
+        assert_eq!(eq.preamp_db, -3.5);
+        assert_eq!(
+            eq.bands_db,
+            [0.0, 0.0, 0.0, 0.0, 3.0, -3.0, 0.0, 0.0, 0.0, -2.5]
+        );
+
+        // Writing the same value again leaves the file byte-for-byte untouched.
+        let before = fs::read_to_string(paths.config_file()).unwrap();
+        write_equalizer_enabled_to_paths(&paths, true).unwrap();
+        write_equalizer_preset_to_paths(&paths, EqualizerPreset::Custom).unwrap();
+        write_setting_to_paths(&paths, "audio.equalizer_band_500", 3.0).unwrap();
+        assert_eq!(fs::read_to_string(paths.config_file()).unwrap(), before);
+
+        // Invalid values are rejected with InvalidInput and leave the file untouched.
+        let invalid: Vec<(String, SettingValue, &str)> = vec![
+            (
+                "audio.equalizer_enabled".into(),
+                SettingValue::String("yes".into()),
+                "expected boolean",
+            ),
+            (
+                "audio.equalizer_preset".into(),
+                SettingValue::String("dance".into()),
+                "flat | pop | rock | jazz | classical | bass | treble | vocal | custom",
+            ),
+            (
+                "audio.equalizer_preamp_db".into(),
+                SettingValue::Float(12.5),
+                "-12..=12",
+            ),
+            (
+                "audio.equalizer_preamp_db".into(),
+                SettingValue::Float(-12.5),
+                "-12..=12",
+            ),
+            (
+                "audio.equalizer_preamp_db".into(),
+                SettingValue::Float(f64::NAN),
+                "out of range",
+            ),
+            (
+                "audio.equalizer_band_31".into(),
+                SettingValue::Float(12.01),
+                "-12..=12",
+            ),
+            (
+                "audio.equalizer_band_16000".into(),
+                SettingValue::Float(-100.0),
+                "-12..=12",
+            ),
+            (
+                "audio.equalizer_band_1000".into(),
+                SettingValue::String("3".into()),
+                "expected a number",
+            ),
+            (
+                "audio.equalizer_band_500".into(),
+                SettingValue::Bool(true),
+                "expected a number",
+            ),
+        ];
+        for (key, value, needle) in invalid {
+            let err = write_setting_to_paths(&paths, &key, value).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{key}: {err}");
+            assert!(err.to_string().contains(needle), "{key}: {err}");
+            assert_eq!(
+                fs::read_to_string(paths.config_file()).unwrap(),
+                before,
+                "{key}"
+            );
+        }
+        assert_eq!(
+            write_equalizer_band_to_paths(&paths, 10, 1.0)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            write_equalizer_band_to_paths(&paths, 0, 12.5)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            write_equalizer_preamp_db_to_paths(&paths, f32::NAN)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert_eq!(fs::read_to_string(paths.config_file()).unwrap(), before);
+
+        // Writing all 10 bands validates everything first (no partial write).
+        let bad_bands = [0.0, 0.0, 0.0, 0.0, 0.0, 13.0, 0.0, 0.0, 0.0, 0.0];
+        assert_eq!(
+            write_equalizer_bands_to_paths(&paths, &bad_bands)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert_eq!(fs::read_to_string(paths.config_file()).unwrap(), before);
+
+        let good_bands = preset_bands(EqualizerPreset::Jazz).unwrap();
+        write_equalizer_bands_to_paths(&paths, &good_bands).unwrap();
+        write_equalizer_preset_to_paths(&paths, EqualizerPreset::Jazz).unwrap();
+        let text = fs::read_to_string(paths.config_file()).unwrap();
+        let parsed = parse_str(&text, "config.toml").unwrap();
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+        assert_eq!(parsed.config.audio.equalizer_preset, EqualizerPreset::Jazz);
+        assert_eq!(parsed.config.audio.equalizer_bands_db, good_bands);
+        assert_eq!(
+            detect_preset(&parsed.config.audio.equalizer_bands_db),
+            EqualizerPreset::Jazz
+        );
+        for needle in [
+            "# equalizer fixture",
+            "device = \"default\" # keep device",
+            "output_buffer_ms = 150 # keep buffer",
+            "equalizer_band_31 = 2.0 # keep b31",
+            "equalizer_band_1000 = -0.5 # keep b1000",
+        ] {
+            assert!(text.contains(needle), "missing {needle:?} in:\n{text}");
+        }
+
+        // A fresh config without an [audio] table gets one appended.
+        let fresh = tempfile::tempdir().unwrap();
+        let fresh_paths = Paths::from_home(fresh.path());
+        write_equalizer_enabled_to_paths(&fresh_paths, true).unwrap();
+        write_equalizer_band_to_paths(&fresh_paths, 5, 3.0).unwrap();
+        let text = fs::read_to_string(fresh_paths.config_file()).unwrap();
+        assert!(text.contains("[audio]"), "{text}");
+        let parsed = parse_str(&text, "fresh.toml").unwrap();
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+        assert!(parsed.config.audio.equalizer_enabled);
+        assert_eq!(parsed.config.audio.equalizer_bands_db[5], 3.0);
+    }
 }
+
 

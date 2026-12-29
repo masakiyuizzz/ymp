@@ -5,6 +5,8 @@
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 
+use crate::config::EqualizerSettings;
+
 /// Maximum number of track segments tracked inside the audio callback
 /// (covers 3 s of ≥ 23 ms tracks at the default `decode_ahead_ms`).
 /// Workers reserve two slots before emitting a segment, so the callback can
@@ -106,6 +108,15 @@ pub struct Shared {
     pub muted: AtomicBool,
     /// Effective linear gain after volume curve and mute (f32 bits).
     pub volume_target_bits: AtomicU32,
+    /// Equalizer configuration published by the engine and read by the audio
+    /// callback: `eq_enabled`, `eq_preamp_bits` (f32 bits) and
+    /// `eq_band_bits` (f32 bits in `EQ_BANDS_HZ` order). `eq_version` is
+    /// bumped (release) after the payload is written; the callback reconfigures
+    /// its `Equalizer` only when it observes a new version.
+    pub eq_version: AtomicU64,
+    pub eq_enabled: AtomicBool,
+    pub eq_preamp_bits: AtomicU32,
+    pub eq_band_bits: [AtomicU32; 10],
     /// Last audible position / duration (microseconds / milliseconds).
     pub position_us: AtomicU64,
     pub duration_ms: AtomicU64,
@@ -144,6 +155,10 @@ impl Shared {
             volume: AtomicU8::new(80),
             muted: AtomicBool::new(false),
             volume_target_bits: AtomicU32::new(1.0f32.to_bits()),
+            eq_version: AtomicU64::new(0),
+            eq_enabled: AtomicBool::new(false),
+            eq_preamp_bits: AtomicU32::new(0.0f32.to_bits()),
+            eq_band_bits: std::array::from_fn(|_| AtomicU32::new(0.0f32.to_bits())),
             position_us: AtomicU64::new(0),
             duration_ms: AtomicU64::new(0),
             track_id: AtomicU64::new(0),
@@ -158,6 +173,36 @@ impl Shared {
             init_done: AtomicBool::new(false),
             alive: AtomicBool::new(true),
         })
+    }
+
+    /// Publish a new equalizer configuration for the audio callback.
+    /// Stores the payload first, then bumps `eq_version` with a release
+    /// operation; the callback loads the version with acquire ordering before
+    /// reading the payload. Lock-free and allocation-free.
+    pub fn publish_equalizer(&self, settings: &EqualizerSettings) {
+        self.eq_enabled.store(settings.enabled, Ordering::Relaxed);
+        self.eq_preamp_bits
+            .store(settings.preamp_db.to_bits(), Ordering::Relaxed);
+        for (slot, &db) in self.eq_band_bits.iter().zip(settings.bands_db.iter()) {
+            slot.store(db.to_bits(), Ordering::Relaxed);
+        }
+        self.eq_version.fetch_add(1, Ordering::Release);
+    }
+
+    /// Snapshot the currently published equalizer configuration. The preset is
+    /// inferred from the bands (`custom` when they match no preset curve);
+    /// the DSP only depends on `enabled`, `preamp_db` and `bands_db`.
+    pub fn load_equalizer(&self) -> EqualizerSettings {
+        let mut bands_db = [0.0f32; 10];
+        for (band, slot) in self.eq_band_bits.iter().enumerate() {
+            bands_db[band] = f32::from_bits(slot.load(Ordering::Relaxed));
+        }
+        EqualizerSettings {
+            enabled: self.eq_enabled.load(Ordering::Relaxed),
+            preset: crate::config::detect_preset(&bands_db),
+            preamp_db: f32::from_bits(self.eq_preamp_bits.load(Ordering::Relaxed)),
+            bands_db,
+        }
     }
 
     /// Request a ring flush; returns the new sequence number to wait for.

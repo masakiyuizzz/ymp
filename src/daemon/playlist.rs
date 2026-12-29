@@ -75,6 +75,15 @@ pub fn parse_entries(content: &str, base_dir: &Path) -> Vec<RawPlaylistEntry> {
             };
         } else if line.starts_with('#') {
             continue;
+        } else if crate::core::track_source::is_remote_uri(line) {
+            // Remote provider URIs (`online://...`) are stored verbatim; they
+            // are never joined against the playlist directory as a relative
+            // filesystem path.
+            out.push(RawPlaylistEntry {
+                path: line.to_string(),
+                title: pending_title.take(),
+                duration_ms: pending_duration.take(),
+            });
         } else {
             let raw = Path::new(line);
             let abs = if raw.is_absolute() {
@@ -264,6 +273,27 @@ mod tests {
         assert_eq!(entries[1].title, None);
         assert_eq!(entries[2].path, "/abs/c.ogg");
         assert_eq!(entries[2].duration_ms, None);
+    }
+
+    #[test]
+    fn m3u_parser_preserves_remote_uris_and_write_round_trips() {
+        let content = "#EXTM3U\n#EXTINF:3,Remote\nonline://netease/song/123\n/abs/a.flac\n";
+        let entries = parse_entries(content, Path::new("/music/list"));
+        assert_eq!(entries[0].path, "online://netease/song/123");
+        assert_eq!(entries[0].title.as_deref(), Some("Remote"));
+        assert_eq!(entries[1].path, "/abs/a.flac");
+
+        let dir = tempfile::tempdir().unwrap();
+        let list_dir = dir.path().join("playlists");
+        let remote = Track::new("online://netease/song/123").with_title("Remote");
+        write_playlist(&list_dir, "remote", false, &[remote]).unwrap();
+        let exists = |p: &Path| p.is_file() || crate::core::track_source::is_remote_path(p);
+        let detail = read_playlist(&list_dir, "remote", &exists).unwrap();
+        assert_eq!(detail.entries.len(), 1);
+        assert_eq!(detail.entries[0].path, "online://netease/song/123");
+        assert_eq!(detail.entries[0].title.as_deref(), Some("Remote"));
+        assert!(detail.entries[0].exists);
+        assert_eq!(detail.missing, 0);
     }
 
     #[test]

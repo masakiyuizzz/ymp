@@ -1,25 +1,20 @@
-//! Action dispatch: every configurable action of `KEY_ACTIONS` lands here
-//! (design §4, §9.1).
+//! Action dispatch: playback, queue and data actions mapped onto daemon RPCs.
+//! Layer / panel actions are handled by the controller (`app::Ui::run_action`).
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::core::{PlaybackOrder, Preset, Repeat};
 use crate::daemon::{
     ClientError, MuteSpec, NoticeKind, PlaylistAction, QueueAction, QueueSnapshot, RpcCommand,
-    RpcResult, SeekSpec, SessionClient, VolumeSpec,
+    RpcResult, SessionClient, SeekSpec, VolumeSpec,
 };
 use crate::theme::expand_home_path;
 
-use super::cover::CoverEngine;
-use super::file_picker::{self, FilePicker, PickerMode};
-use super::model::{Exit, Focus, Model};
-use super::overlay::{DrawerKind, Overlay};
+use super::model::Model;
+use super::overlay::Overlay;
 use super::strings::tr;
 
-/// The RPC surface used by action dispatch. Implemented by the real
-/// `SessionClient` and by in-memory test doubles, so every UI interaction can
-/// be exercised without a daemon.
 pub trait RpcClient {
     fn request(&mut self, command: RpcCommand) -> Result<RpcResult, ClientError>;
     fn queue_snapshot(&mut self) -> Result<QueueSnapshot, ClientError>;
@@ -35,11 +30,9 @@ impl RpcClient for SessionClient {
     }
 }
 
-/// Everything an action may touch.
 pub struct Ctx<'a> {
     pub model: &'a mut Model,
     pub client: &'a mut dyn RpcClient,
-    pub cover: &'a mut CoverEngine,
     pub now: Instant,
 }
 
@@ -64,11 +57,34 @@ fn send(ctx: &mut Ctx, command: RpcCommand) -> Option<RpcResult> {
     }
 }
 
+fn preset_parts(preset: Preset) -> (PlaybackOrder, Repeat) {
+    match preset {
+        Preset::Seq => (PlaybackOrder::Seq, Repeat::Off),
+        Preset::Rev => (PlaybackOrder::Rev, Repeat::Off),
+        Preset::Shuffle => (PlaybackOrder::Shuffle, Repeat::Off),
+        Preset::One => (PlaybackOrder::Seq, Repeat::One),
+        Preset::All => (PlaybackOrder::Seq, Repeat::All),
+    }
+}
+
+/// Apply the target preset to the cached status before the RPC round-trip so
+/// rapid mode clicks still cycle 1→2→3→4→5 before the daemon status arrives.
+fn apply_mode_optimistic(model: &mut Model, preset: Preset) {
+    let (order, repeat) = preset_parts(preset);
+    if let Some(status) = model.status.as_mut() {
+        status.order = order;
+        status.repeat = repeat;
+    }
+    model.queue.order = order;
+    model.queue.repeat = repeat;
+}
+
 fn current_preset(model: &Model) -> Preset {
-    let Some(status) = model.status.as_ref() else {
-        return Preset::Seq;
+    let (order, repeat) = match model.status.as_ref() {
+        Some(status) => (status.order, status.repeat),
+        None => (model.queue.order, model.queue.repeat),
     };
-    match (status.order, status.repeat) {
+    match (order, repeat) {
         (PlaybackOrder::Shuffle, _) => Preset::Shuffle,
         (_, Repeat::One) => Preset::One,
         (PlaybackOrder::Rev, Repeat::Off) => Preset::Rev,
@@ -78,32 +94,22 @@ fn current_preset(model: &Model) -> Preset {
 }
 
 fn seek_relative(ctx: &mut Ctx, seconds: i64) {
-    let command = RpcCommand::Seek {
-        target: SeekSpec::relative(seconds.saturating_mul(1000)),
-    };
+    let command = RpcCommand::Seek { target: SeekSpec::relative(seconds.saturating_mul(1000)) };
     send(ctx, command);
 }
 
 pub fn seek_absolute(ctx: &mut Ctx, ms: u64) {
-    let command = RpcCommand::Seek {
-        target: SeekSpec::absolute(ms),
-    };
+    let command = RpcCommand::Seek { target: SeekSpec::absolute(ms) };
     send(ctx, command);
 }
 
-/// True when the queue panel has the keyboard focus (or a queue drawer is
-/// open).
+/// True when the queue sheet is open.
 pub fn queue_context(model: &Model) -> bool {
-    (model.focus == Focus::Queue && (model.queue_visible() || model.layout_hint.queue_visible))
-        || model
-            .overlays
-            .items()
-            .iter()
-            .any(|item| matches!(item, Overlay::Drawer { what: DrawerKind::Queue }))
+    model.overlays.items().iter().any(|item| matches!(item, Overlay::Queue))
 }
 
 /// `play_selected`: the visible list becomes the queue and playback starts at
-/// the selected entry (design §2.6, ymp.md §4.2).
+/// the selected entry.
 pub fn play_selected(ctx: &mut Ctx) {
     let paths = ctx.model.visible_track_paths();
     if paths.is_empty() {
@@ -111,101 +117,42 @@ pub fn play_selected(ctx: &mut Ctx) {
         info(ctx, message);
         return;
     }
-    let wanted = ctx
-        .model
-        .selected_track_path()
-        .unwrap_or_else(|| paths[0].clone());
-    let command = RpcCommand::Play {
-        paths,
-        autoplay: false,
-    };
+    let wanted = ctx.model.selected_track_path().unwrap_or_else(|| paths[0].clone());
+    let command = RpcCommand::Play { paths, autoplay: false };
     if send(ctx, command).is_none() {
         return;
     }
     match ctx.client.queue_snapshot() {
         Ok(queue) => {
-            let index = queue
-                .items
-                .iter()
-                .position(|entry| entry.track.path == wanted)
-                .unwrap_or(0);
+            let index = queue.items.iter().position(|entry| entry.track.path == wanted).unwrap_or(0);
             ctx.model.apply_queue(queue);
-            let jump = RpcCommand::Queue {
-                action: QueueAction::Play { index },
-            };
+            let jump = RpcCommand::Queue { action: QueueAction::Play { index } };
             send(ctx, jump);
         }
         Err(error) => report(ctx, error.message()),
     }
 }
 
-fn playlist_list(ctx: &mut Ctx) -> Option<Vec<crate::daemon::PlaylistInfo>> {
-    let command = RpcCommand::Playlist {
-        action: PlaylistAction::List,
-    };
-    match ctx.client.request(command) {
-        Ok(RpcResult::PlaylistList { playlists }) => Some(playlists),
-        Ok(_) => None,
-        Err(error) => {
-            report(ctx, error.message());
-            None
-        }
-    }
-}
-
-fn playlist_show(ctx: &mut Ctx, name: String) -> Option<crate::daemon::PlaylistDetail> {
-    let command = RpcCommand::Playlist {
-        action: PlaylistAction::Show { name },
-    };
+pub fn playlist_show(ctx: &mut Ctx, name: String) -> Option<crate::daemon::PlaylistDetail> {
+    let command = RpcCommand::Playlist { action: PlaylistAction::Show { name } };
     match ctx.client.request(command) {
         Ok(RpcResult::PlaylistShow(detail)) => Some(detail),
         _ => None,
     }
 }
 
-fn playlist_open(ctx: &mut Ctx) {
-    let Some(playlists) = playlist_list(ctx) else {
-        return;
-    };
-    let detail = match playlists.first() {
-        Some(first) => playlist_show(ctx, first.name.clone()),
-        None => None,
-    };
-    let now = ctx.now;
-    ctx.model.open_overlay(
-        Overlay::PlaylistOpen {
-            playlists,
-            sel: 0,
-            detail,
-            confirm_delete: false,
-            detail_scroll: 0,
-            list_scroll: 0,
-        },
-        now,
-    );
-}
-
-/// Refresh the detail pane of the playlist popover for its selection.
+/// Refresh the detail preview of the playlists sheet for its selection.
 pub fn playlist_refresh_detail(ctx: &mut Ctx) {
     let name = match ctx.model.overlays.top() {
-        Some(Overlay::PlaylistOpen { playlists, sel, .. }) => {
-            playlists.get(*sel).map(|item| item.name.clone())
-        }
+        Some(Overlay::PlaylistOpen { playlists, sel, .. }) => playlists.get(*sel).map(|item| item.name.clone()),
         _ => None,
     };
     let Some(name) = name else {
         return;
     };
     let detail = playlist_show(ctx, name);
-    if let Some(Overlay::PlaylistOpen {
-        detail: slot,
-        confirm_delete,
-        detail_scroll,
-        ..
-    }) = ctx.model.overlays.top_mut()
-    {
+    if let Some(Overlay::PlaylistOpen { detail: slot, detail_scroll, .. }) = ctx.model.overlays.top_mut() {
         *slot = detail;
-        *confirm_delete = false;
         *detail_scroll = 0;
     }
     ctx.model.mark_dirty();
@@ -213,62 +160,22 @@ pub fn playlist_refresh_detail(ctx: &mut Ctx) {
 
 pub fn playlist_play_selected(ctx: &mut Ctx) {
     let name = match ctx.model.overlays.top() {
-        Some(Overlay::PlaylistOpen { playlists, sel, .. }) => {
-            playlists.get(*sel).map(|item| item.name.clone())
-        }
+        Some(Overlay::PlaylistOpen { playlists, sel, .. }) => playlists.get(*sel).map(|item| item.name.clone()),
         _ => None,
     };
     let Some(name) = name else {
         return;
     };
-    let command = RpcCommand::Playlist {
-        action: PlaylistAction::Play { name },
-    };
+    let command = RpcCommand::Playlist { action: PlaylistAction::Play { name } };
     if send(ctx, command).is_some() {
         let now = ctx.now;
         ctx.model.close_overlay(now);
     }
 }
 
-pub fn playlist_remove_selected(ctx: &mut Ctx) {
-    let (name, confirmed) = match ctx.model.overlays.top() {
-        Some(Overlay::PlaylistOpen {
-            playlists,
-            sel,
-            confirm_delete,
-            ..
-        }) => (
-            playlists.get(*sel).map(|item| item.name.clone()),
-            *confirm_delete,
-        ),
-        _ => (None, false),
-    };
-    let Some(name) = name else {
-        return;
-    };
-    if !confirmed {
-        if let Some(Overlay::PlaylistOpen { confirm_delete, .. }) = ctx.model.overlays.top_mut() {
-            *confirm_delete = true;
-        }
-        ctx.model.mark_dirty();
-        return;
-    }
-    let command = RpcCommand::Playlist {
-        action: PlaylistAction::Remove { name },
-    };
-    if send(ctx, command).is_some() {
-        playlist_open(ctx);
-    }
-}
-
 pub fn playlist_save_submit(ctx: &mut Ctx, name: String, from_library: bool, force: bool) {
     if !valid_playlist_name(&name) {
-        let message = tr(
-            ctx.model.lang,
-            "允许字符：A-Z a-z 0-9 . _ -",
-            "allowed characters: A-Z a-z 0-9 . _ -",
-        )
-        .to_string();
+        let message = tr(ctx.model.lang, "允许字符：A-Z a-z 0-9 . _ -", "allowed characters: A-Z a-z 0-9 . _ -").to_string();
         if let Some(Overlay::PlaylistSave { error, .. }) = ctx.model.overlays.top_mut() {
             *error = Some(message);
         }
@@ -276,11 +183,7 @@ pub fn playlist_save_submit(ctx: &mut Ctx, name: String, from_library: bool, for
         return;
     }
     let command = RpcCommand::Playlist {
-        action: PlaylistAction::Save {
-            name,
-            force,
-            from_library,
-        },
+        action: PlaylistAction::Save { name, force, from_library },
     };
     match ctx.client.request(command) {
         Ok(_) => {
@@ -291,12 +194,7 @@ pub fn playlist_save_submit(ctx: &mut Ctx, name: String, from_library: bool, for
         }
         Err(error) => {
             let message = error.message();
-            if let Some(Overlay::PlaylistSave {
-                error: slot,
-                exists,
-                ..
-            }) = ctx.model.overlays.top_mut()
-            {
+            if let Some(Overlay::PlaylistSave { error: slot, exists, .. }) = ctx.model.overlays.top_mut() {
                 *exists = true;
                 *slot = Some(message);
             }
@@ -308,9 +206,7 @@ pub fn playlist_save_submit(ctx: &mut Ctx, name: String, from_library: bool, for
 pub fn valid_playlist_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
 pub fn set_library_roots(ctx: &mut Ctx, paths: Vec<String>) {
@@ -320,50 +216,25 @@ pub fn set_library_roots(ctx: &mut Ctx, paths: Vec<String>) {
     let command = RpcCommand::SetLibraryRoots { paths };
     if send(ctx, command).is_some() {
         let now = ctx.now;
-        ctx.model.close_overlay(now);
+        ctx.model.overlays.pop();
+        ctx.model.anim.overlay_out = Some(now);
+        ctx.model.mark_dirty();
     }
 }
 
-/// Dispatch one action name. Returns false when the action is unknown.
+/// Dispatch one data/playback action. Returns false only for unknown names;
+/// UI-layer actions are accepted silently (the controller handles them).
 pub fn dispatch(ctx: &mut Ctx, action: &str) -> bool {
     let lang = ctx.model.lang;
     match action {
         "detach" => {
             let now = ctx.now;
             ctx.model.anim.detach_flash = Some(now);
-            ctx.model.exit = Some(Exit::Detach);
+            ctx.model.exit = Some(super::model::Exit::Detach);
         }
         "quit" => {
             let _ = ctx.client.request(RpcCommand::Quit { all: false });
-            ctx.model.exit = Some(Exit::Quit);
-        }
-        "back" => {
-            let now = ctx.now;
-            if ctx.model.close_overlay(now) {
-                return true;
-            }
-            if ctx.model.searching || ctx.model.filter_active {
-                ctx.model.clear_filter();
-                return true;
-            }
-            if ctx.model.view == crate::core::view::BrowseView::Settings {
-                let back = ctx.model.settings_return_view();
-                ctx.model.set_view(back);
-                return true;
-            }
-            if ctx.model.leave_drill() {
-                return true;
-            }
-            ctx.model.anim.detach_flash = Some(now);
-            ctx.model.exit = Some(Exit::Detach);
-        }
-        "help" => {
-            let now = ctx.now;
-            if matches!(ctx.model.overlays.top(), Some(Overlay::Help { .. })) {
-                ctx.model.close_overlay(now);
-            } else {
-                ctx.model.open_overlay(Overlay::Help { scroll: 0 }, now);
-            }
+            ctx.model.exit = Some(super::model::Exit::Quit);
         }
         "play_pause" => {
             let idle = ctx
@@ -378,11 +249,7 @@ pub fn dispatch(ctx: &mut Ctx, action: &str) -> bool {
                 send(ctx, RpcCommand::Toggle);
             }
         }
-        "play_selected" => {
-            if !ctx.model.enter_selected_group() {
-                play_selected(ctx);
-            }
-        }
+        "play_selected" => play_selected(ctx),
         "next" => {
             send(ctx, RpcCommand::Next);
         }
@@ -407,23 +274,14 @@ pub fn dispatch(ctx: &mut Ctx, action: &str) -> bool {
         }
         "volume_down" => {
             let step = ctx.model.cfg.playback.volume_step as i16;
-            let command = RpcCommand::Volume {
-                value: VolumeSpec::adjust(-step),
-            };
-            send(ctx, command);
+            send(ctx, RpcCommand::Volume { value: VolumeSpec::adjust(-step) });
         }
         "volume_up" => {
             let step = ctx.model.cfg.playback.volume_step as i16;
-            let command = RpcCommand::Volume {
-                value: VolumeSpec::adjust(step),
-            };
-            send(ctx, command);
+            send(ctx, RpcCommand::Volume { value: VolumeSpec::adjust(step) });
         }
         "mute" => {
-            let command = RpcCommand::Mute {
-                state: MuteSpec::Toggle,
-            };
-            send(ctx, command);
+            send(ctx, RpcCommand::Mute { state: MuteSpec::Toggle });
         }
         "move_down" | "move_up" | "page_down" | "page_up" | "home" | "end" => {
             let delta = match action {
@@ -437,338 +295,150 @@ pub fn dispatch(ctx: &mut Ctx, action: &str) -> bool {
                 match action {
                     "home" => {
                         ctx.model.queue_sel = 0;
-                        let current_height = ctx.model.queue_height;
-                        ctx.model.sync_queue_offset(current_height);
+                        let h = ctx.model.queue_height;
+                        ctx.model.sync_queue_offset(h);
                     }
                     "end" => {
                         ctx.model.queue_sel = len.saturating_sub(1);
-                        let current_height = ctx.model.queue_height;
-                        ctx.model.sync_queue_offset(current_height);
+                        let h = ctx.model.queue_height;
+                        ctx.model.sync_queue_offset(h);
                     }
                     "page_down" => ctx.model.move_queue_sel(height),
                     "page_up" => ctx.model.move_queue_sel(-height),
                     _ => ctx.model.move_queue_sel(delta),
                 }
                 ctx.model.mark_dirty();
-            } else if ctx.model.focus == Focus::Stage && ctx.model.show_lyrics {
-                let total = ctx.model.lyrics.lines.len().max(ctx.model.lyrics.plain.len());
-                if total == 0 {
-                    ctx.model.mark_dirty();
-                    return true;
-                }
-                let total = ctx.model.lyrics.lines.len().max(ctx.model.lyrics.plain.len());
-                let last = total.saturating_sub(1);
-                match action {
-                    "home" => ctx.model.lyrics_scroll = 0,
-                    "end" => ctx.model.lyrics_scroll = last,
-                    "page_up" => {
-                        ctx.model.lyrics_scroll = ctx.model.lyrics_scroll.saturating_sub(3)
-                    }
-                    "page_down" => {
-                        ctx.model.lyrics_scroll = (ctx.model.lyrics_scroll + 3).min(last)
-                    }
-                    "move_up" => {
-                        ctx.model.lyrics_scroll = ctx.model.lyrics_scroll.saturating_sub(1)
-                    }
-                    _ => ctx.model.lyrics_scroll = (ctx.model.lyrics_scroll + 1).min(last),
-                }
-                ctx.model.lyrics_manual_until = Some(ctx.now + std::time::Duration::from_secs(3));
-                ctx.model.mark_dirty();
             } else {
+                // Home / cover wall / list selection.
                 match action {
-                    "page_down" => ctx.model.page(1),
-                    "page_up" => ctx.model.page(-1),
-                    "home" => ctx.model.home(),
-                    "end" => ctx.model.end(),
-                    _ => ctx.model.move_sel(delta),
+                    "home" => ctx.model.home_first(),
+                    "end" => ctx.model.home_last(),
+                    "move_down" => ctx.model.move_home_sel(1),
+                    "move_up" => ctx.model.move_home_sel(-1),
+                    _ => {}
                 }
+                let sel = ctx.model.home_sel();
+                let h = ctx.model.list_height.max(1) as usize;
+                if sel < ctx.model.offset {
+                    ctx.model.offset = sel;
+                }
+                if sel >= ctx.model.offset + h {
+                    ctx.model.offset = sel + 1 - h;
+                }
+                ctx.model.mark_dirty();
             }
         }
         "mode_seq" => {
+            apply_mode_optimistic(ctx.model, Preset::Seq);
             send(ctx, RpcCommand::Mode { preset: Preset::Seq });
             ctx.model.anim.mode_flash = Some(ctx.now);
         }
         "mode_rev" => {
+            apply_mode_optimistic(ctx.model, Preset::Rev);
             send(ctx, RpcCommand::Mode { preset: Preset::Rev });
             ctx.model.anim.mode_flash = Some(ctx.now);
         }
         "mode_shuffle" => {
+            apply_mode_optimistic(ctx.model, Preset::Shuffle);
             send(ctx, RpcCommand::Mode { preset: Preset::Shuffle });
             ctx.model.anim.mode_flash = Some(ctx.now);
         }
         "mode_one" => {
+            apply_mode_optimistic(ctx.model, Preset::One);
             send(ctx, RpcCommand::Mode { preset: Preset::One });
             ctx.model.anim.mode_flash = Some(ctx.now);
         }
         "mode_all" => {
+            apply_mode_optimistic(ctx.model, Preset::All);
             send(ctx, RpcCommand::Mode { preset: Preset::All });
             ctx.model.anim.mode_flash = Some(ctx.now);
         }
         "cycle_mode" => {
             let next = current_preset(ctx.model).next();
+            apply_mode_optimistic(ctx.model, next);
             let command = RpcCommand::Mode { preset: next };
-            send(ctx, command);
+            if send(ctx, command).is_some() {
+                let (order, repeat) = preset_parts(next);
+                let label = super::strings::mode_label(lang, order, repeat);
+                info(ctx, format!("{}：{label}", tr(lang, "模式", "Mode")));
+            }
             ctx.model.anim.mode_flash = Some(ctx.now);
         }
         "cycle_repeat" => {
-            let next = ctx
-                .model
-                .status
-                .as_ref()
-                .map(|status| status.repeat.next())
-                .unwrap_or(Repeat::All);
+            let next = ctx.model.status.as_ref().map(|status| status.repeat.next()).unwrap_or(Repeat::All);
             let command = RpcCommand::Repeat { repeat: next };
-            send(ctx, command);
+            if send(ctx, command).is_some() {
+                info(ctx, format!("repeat: {}", next.as_str()));
+            }
             ctx.model.anim.mode_flash = Some(ctx.now);
         }
-        "cycle_view" => {
-            // s restores a collapsed left pane first (without changing the
-            // view); the next press cycles views.
-            if ctx.model.left_collapsed {
-                ctx.model.left_collapsed = false;
-                ctx.model.mark_dirty();
-                return true;
-            }
-            let next = ctx.model.view.next();
-            ctx.model.set_view(next);
-        }
-        "view_all" => {
-            if ctx.model.left_collapsed {
-                ctx.model.left_collapsed = false;
-            }
-            ctx.model.set_view(crate::core::view::BrowseView::All)
-        }
-        "view_albums" => {
-            if ctx.model.left_collapsed {
-                ctx.model.left_collapsed = false;
-            }
-            ctx.model.set_view(crate::core::view::BrowseView::Albums)
-        }
-        "view_artists" => {
-            if ctx.model.left_collapsed {
-                ctx.model.left_collapsed = false;
-            }
-            ctx.model.set_view(crate::core::view::BrowseView::Artists)
-        }
-        "view_folders" => {
-            if ctx.model.left_collapsed {
-                ctx.model.left_collapsed = false;
-            }
-            ctx.model.set_view(crate::core::view::BrowseView::Folders)
-        }
+        "view_all" => ctx.model.set_view(crate::core::view::BrowseView::All),
+        "view_albums" => ctx.model.set_view(crate::core::view::BrowseView::Albums),
+        "view_artists" => ctx.model.set_view(crate::core::view::BrowseView::Artists),
+        "view_folders" => ctx.model.set_view(crate::core::view::BrowseView::Folders),
         "cycle_sort" => {
             ctx.model.cycle_sort();
-            let message =
-                tr(lang, "排序已切换（仅本次界面）", "sort changed (this UI only)").to_string();
+            let message = tr(lang, "排序已切换（仅本次界面）", "sort changed (this UI only)").to_string();
             info(ctx, message);
-        }
-        "search" => {
-            ctx.model.start_search();
-        }
-        "queue_view" => {
-            if ctx.model.view_hides_queue() {
-                let message = tr(
-                    lang,
-                    "当前视图不显示队列（切回全部 / 专辑 / 艺术家）",
-                    "the queue is hidden in this view (switch to All / Albums / Artists)",
-                )
-                .to_string();
-                info(ctx, message);
-                return true;
-            }
-            let was_open = ctx.model.queue_expanded && !ctx.model.left_collapsed;
-            if ctx.model.toggle_queue() {
-                ctx.model.focus = if was_open { Focus::List } else { Focus::Queue };
-                ctx.model.mark_dirty();
-            }
         }
         "play_next" => {
             let paths = ctx.model.selected_paths();
             if !paths.is_empty() {
-                let command = RpcCommand::Queue {
-                    action: QueueAction::Next { paths },
-                };
-                send(ctx, command);
+                let command = RpcCommand::Queue { action: QueueAction::Next { paths } };
+                if send(ctx, command).is_some() {
+                    info(ctx, tr(lang, "已设为下一首", "Queued next").to_string());
+                }
             }
         }
         "add_to_queue" => {
             let paths = ctx.model.selected_paths();
             if !paths.is_empty() {
-                let command = RpcCommand::Queue {
-                    action: QueueAction::Add { paths },
-                };
-                send(ctx, command);
+                let command = RpcCommand::Queue { action: QueueAction::Add { paths } };
+                if send(ctx, command).is_some() {
+                    info(ctx, tr(lang, "已加入队尾", "Added to queue").to_string());
+                }
             }
         }
         "remove_from_queue" => {
             if !queue_context(ctx.model) {
-                let message = tr(lang, "请先打开队列视图", "open the queue view first").to_string();
-                info(ctx, message);
+                info(ctx, tr(lang, "请先打开队列（v）", "Open the queue first (v)").to_string());
                 return true;
             }
             let index = ctx.model.queue_sel;
-            let command = RpcCommand::Queue {
-                action: QueueAction::Remove { index },
-            };
+            let command = RpcCommand::Queue { action: QueueAction::Remove { index } };
             send(ctx, command);
         }
         "queue_move_up" | "queue_move_down" => {
-            if !queue_context(ctx.model) {
-                let message = tr(lang, "请先打开队列视图", "open the queue view first").to_string();
-                info(ctx, message);
-                return true;
-            }
+            let delta = if action == "queue_move_up" { -1 } else { 1 };
             let from = ctx.model.queue_sel;
             let len = ctx.model.queue.items.len();
             if len < 2 {
                 return true;
             }
-            let to = if action == "queue_move_up" {
-                from.saturating_sub(1)
-            } else {
-                (from + 1).min(len - 1)
-            };
-            if to == from {
-                return true;
+            let to = ((from as i32) + delta).clamp(0, len as i32 - 1) as usize;
+            if to != from {
+                send(ctx, RpcCommand::Queue { action: QueueAction::Move { from, to } });
+                ctx.model.queue_sel = to;
+                let h = ctx.model.queue_height;
+                ctx.model.sync_queue_offset(h);
             }
-            let command = RpcCommand::Queue {
-                action: QueueAction::Move { from, to },
-            };
-            send(ctx, command);
-            ctx.model.queue_sel = to;
-            let height = ctx.model.queue_height;
-            ctx.model.sync_queue_offset(height);
-        }
-        "clear_queue" => {
-            let command = RpcCommand::Queue {
-                action: QueueAction::Clear,
-            };
-            send(ctx, command);
         }
         "goto_now" => {
-            ctx.model.focus = Focus::List;
             ctx.model.select_current_track();
-        }
-        "toggle_follow" => {
-            ctx.model.follow = !ctx.model.follow;
-            if ctx.model.follow {
-                ctx.model.select_current_track();
-            }
             ctx.model.mark_dirty();
         }
-        "toggle_cover" => {
-            ctx.model.show_cover = !ctx.model.show_cover;
-            ctx.model.mark_dirty();
-        }
-        "toggle_spectrum" => {
-            ctx.model.show_spectrum = !ctx.model.show_spectrum;
-            ctx.model.mark_dirty();
-        }
-        "toggle_lyrics" => {
-            ctx.model.show_lyrics = !ctx.model.show_lyrics;
-            if ctx.model.show_lyrics {
-                ctx.model.focus = Focus::Stage;
-            }
-            ctx.model.mark_dirty();
-        }
-        "playlist_open" => playlist_open(ctx),
-        "playlist_save" => {
-            let name = default_playlist_name();
-            let now = ctx.now;
-            ctx.model.open_overlay(
-                Overlay::PlaylistSave {
-                    name,
-                    from_library: false,
-                    error: None,
-                    exists: false,
-                },
-                now,
-            );
-        }
-        "rescan" => {
-            let roots = ctx.model.library.roots.clone();
-            if roots.is_empty() {
-                let message = tr(lang, "还没有曲库目录", "no library root yet").to_string();
-                info(ctx, message);
-                return true;
-            }
-            let command = RpcCommand::SetLibraryRoots { paths: roots };
-            if send(ctx, command).is_some() {
-                let message = tr(lang, "已重新扫描", "rescan started").to_string();
-                info(ctx, message);
-            }
-        }
-        "refresh_covers" => {
-            ctx.cover.invalidate();
-            ctx.model.mark_dirty();
-            let message = tr(lang, "封面缓存已清空", "cover cache cleared").to_string();
-            info(ctx, message);
-        }
-        "terminal_guide" => {
-            let now = ctx.now;
-            ctx.model.open_overlay(Overlay::Guide, now);
-        }
-        "focus_cycle" => {
-            let has_queue = ctx.model.queue_visible();
-            ctx.model.focus = ctx.model.focus.next(has_queue);
-            ctx.model.anim.focus = Some(ctx.now);
-            ctx.model.mark_dirty();
-        }
-        "focus_prev" => {
-            let has_queue = ctx.model.queue_visible();
-            ctx.model.focus = ctx.model.focus.prev(has_queue);
-            ctx.model.anim.focus = Some(ctx.now);
-            ctx.model.mark_dirty();
-        }
-        "stage_cycle" => {
-            // t collapses/restores the right-hand stage pane.
-            ctx.model.toggle_stage();
-        }
-        "command_palette" => {
-            let now = ctx.now;
-            ctx.model.open_overlay(
-                Overlay::Palette {
-                    query: String::new(),
-                    sel: 0,
-                    category: 0,
-                    scroll: 0,
-                },
-                now,
-            );
-        }
-        "open_dir" => {
-            // yazi-style folder tree; Ctrl+L inside the picker keeps the old
-            // "type / paste a path" fallback available.
-            let home = std::env::var_os("HOME").map(PathBuf::from);
-            let start = file_picker::initial_dir(
-                PickerMode::Folder,
-                Path::new(""),
-                &ctx.model.library.roots,
-                ctx.model.file_picker_last_dir.as_deref(),
-                home.as_deref(),
-            );
-            let quick = file_picker::quick_locations(
-                lang,
-                PickerMode::Folder,
-                Path::new(""),
-                &ctx.model.library.roots,
-                home.as_deref(),
-            );
-            let state = FilePicker::new(PickerMode::Folder, &start, lang)
-                .with_places(home, quick);
-            let now = ctx.now;
-            ctx.model.open_overlay(Overlay::FilePicker(state), now);
-        }
+        // UI-layer actions handled by the controller: accept quietly.
+        "back" | "help" | "cycle_view" | "search" | "queue_view" | "stage" | "source_switch"
+        | "menu" | "downloads" | "lyrics_options" | "spectrum_style_next" | "toggle_spectrum"
+        | "toggle_lyrics" | "toggle_cover" | "toggle_follow" | "stage_cycle" | "playlist_open"
+        | "playlist_save" | "command_palette" | "open_dir" | "terminal_guide" | "clear_queue"
+        | "rescan" | "refresh_covers" | "focus_cycle" | "focus_prev" | "search_scope_next" => {}
         _ => return false,
     }
     true
 }
 
 /// Directory / history suggestions for the `open_dir` modal.
-///
-/// The last whitespace-separated token is completed: existing library roots
-/// that match the prefix come first (history), followed by subdirectories of
-/// the typed parent directory (hidden entries skipped).
 pub fn open_dir_candidates(input: &str, roots: &[String]) -> Vec<String> {
     const LIMIT: usize = 64;
     let mut out: Vec<String> = Vec::new();
@@ -778,20 +448,15 @@ pub fn open_dir_candidates(input: &str, roots: &[String]) -> Vec<String> {
         }
     };
     let trimmed = input.trim_end();
-    let token_start = trimmed
-        .rfind(char::is_whitespace)
-        .map(|index| index + 1)
-        .unwrap_or(0);
+    let token_start = trimmed.rfind(char::is_whitespace).map(|index| index + 1).unwrap_or(0);
     let prefix_extra = &trimmed[..token_start];
     let token = &trimmed[token_start..];
-
     let token_lower = token.to_lowercase();
     for root in roots {
         if token.is_empty() || root.to_lowercase().starts_with(&token_lower) {
             push(format!("{prefix_extra}{root}"));
         }
     }
-
     let (dir_part, name_prefix) = match token.rfind('/') {
         Some(index) => (token[..=index].to_string(), token[index + 1..].to_string()),
         None => (String::new(), token.to_string()),
@@ -819,15 +484,9 @@ pub fn open_dir_candidates(input: &str, roots: &[String]) -> Vec<String> {
     out
 }
 
-/// Replace the last token of the `open_dir` input with a candidate. Directories
-/// keep their trailing `/`; complete roots get a trailing space so another
-/// folder can be appended.
 pub fn fill_open_dir_candidate(input: &str, candidate: &str) -> String {
     let trimmed = input.trim_end();
-    let token_start = trimmed
-        .rfind(char::is_whitespace)
-        .map(|index| index + 1)
-        .unwrap_or(0);
+    let token_start = trimmed.rfind(char::is_whitespace).map(|index| index + 1).unwrap_or(0);
     let mut out = String::from(&trimmed[..token_start]);
     out.push_str(candidate);
     if !candidate.ends_with('/') {
@@ -836,12 +495,10 @@ pub fn fill_open_dir_candidate(input: &str, candidate: &str) -> String {
     out
 }
 
-/// Queue entry play (queue view Enter).
+/// Queue entry play (queue sheet Enter / double click).
 pub fn queue_play_selected(ctx: &mut Ctx) {
     let index = ctx.model.queue_sel;
-    let command = RpcCommand::Queue {
-        action: QueueAction::Play { index },
-    };
+    let command = RpcCommand::Queue { action: QueueAction::Play { index } };
     send(ctx, command);
 }
 
@@ -858,18 +515,11 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
-/// Default playlist name: `mix-YYYYMMDD-HHMM` (design §4.13).
+/// Default playlist name: `mix-YYYYMMDD-HHMM`.
 pub fn default_playlist_name() -> String {
-    let seconds = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+    let seconds = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
     let days = seconds.div_euclid(86_400);
     let rest = seconds.rem_euclid(86_400);
     let (year, month, day) = civil_from_days(days);
-    format!(
-        "mix-{year:04}{month:02}{day:02}-{:02}{:02}",
-        rest / 3600,
-        (rest % 3600) / 60
-    )
+    format!("mix-{year:04}{month:02}{day:02}-{:02}{:02}", rest / 3600, (rest % 3600) / 60)
 }

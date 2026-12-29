@@ -1,3 +1,6 @@
+// Public background-image helpers kept for the theme import path and tests.
+#![allow(dead_code)]
+
 //! Theme background image layer (Kitty graphics protocol).
 //!
 //! A user theme may point at an image (`background_image`). For Kitty
@@ -21,7 +24,8 @@ use image::{DynamicImage, ImageFormat, RgbaImage};
 use ratatui::layout::Rect;
 
 use crate::graphics::{kitty_delete_image, kitty_upload_png, Protocol};
-use crate::theme::{resolve_background, BackgroundFit, BackgroundSpec};
+use crate::theme::{resolve_background, BackgroundFit, BackgroundSpec, ThemeTokens};
+use super::bg_presets::{ensure_preset_cached_with_theme, theme_tokens_for_name, BgPreset};
 
 /// Bump when the transcode output changes in a way that invalidates old files.
 pub const BACKGROUND_CACHE_VERSION: u32 = 1;
@@ -205,6 +209,96 @@ pub fn transcode_background(
         .write_to(&mut cursor, ImageFormat::Png)
         .map_err(|error| format!("cannot encode background PNG: {error}"))?;
     Ok(cursor.into_inner())
+}
+
+/// Build a `BackgroundSpec` that feeds one background preset into the
+/// existing Kitty background engine.
+///
+/// The preset PNG is rendered (or reused from cache) at the exact terminal
+/// pixel canvas `px_w x px_h` with `theme_name`'s colours and `dim_pct`
+/// baked in, so the returned spec uses `fit = Cover`, `scale = 1`, centred,
+/// and `dim = 0.0` (the engine's own dim pass is a no-op; the preset image is
+/// already the right shape, so cover maps it 1:1).
+///
+/// - `preset == BgPreset::None` returns `Ok(None)`: hide the layer and paint
+///   plain `bg.base` (the caller passes `spec: None` / clears its own id).
+/// - `cache_dir` can be `backgrounds/.kitty` (the engine's cache directory):
+///   preset files are named `bgpreset-*.png` and are never pruned by the
+///   imported-image `bg-*.png` cache or vice versa.
+/// - Any failure (empty canvas, cache write failure, encode error) is an
+///   ordinary `Err(String)`: warn once and fall back to no background.
+/// - Tokens come from `theme_tokens_for_name(theme_name)` (built-ins resolve
+///   directly; unknown/custom names fall back to the midnight palette). When a
+///   custom theme was loaded, call [`preset_background_spec_with_theme`] so its
+///   loaded tokens are used for rendering and the cache fingerprint.
+///
+/// Wiring for the renderer:
+/// ```ignore
+/// let px_w = cols as u32 * cell_w as u32;
+/// let px_h = rows as u32 * cell_h as u32;
+/// let spec = background::preset_background_spec(
+///     &cache_dir, theme_name, active_preset, dim_pct, px_w, px_h,
+/// )?;
+/// let want = BackgroundWant {
+///     spec: spec.as_ref(), // None preset -> layer cleared
+///     cols, rows, cell_w, cell_h,
+///     z_cover: if kitty_z { Some(cover_z) } else { None },
+/// };
+/// let sync = engine.sync(out, Some(&want), now)?;
+/// ```
+pub fn preset_background_spec(
+    cache_dir: &Path,
+    theme_name: &str,
+    preset: BgPreset,
+    dim_pct: u8,
+    px_w: u32,
+    px_h: u32,
+) -> Result<Option<BackgroundSpec>, String> {
+    let theme = theme_tokens_for_name(theme_name);
+    preset_background_spec_with_theme(cache_dir, &theme, theme_name, preset, dim_pct, px_w, px_h)
+}
+
+/// Like [`preset_background_spec`] but renders with already-loaded
+/// [`ThemeTokens`] (custom user themes / live token previews).
+///
+/// `theme_name` is used for palette flavour and the cache key; the token
+/// colours come from `theme`, and a fingerprint of every token is part of the
+/// cache file name, so overrides never collide with built-in cache entries.
+/// `preset == BgPreset::None`, the empty-canvas check and the >MAX canvas
+/// clamping match [`preset_background_spec`].
+pub fn preset_background_spec_with_theme(
+    cache_dir: &Path,
+    theme: &ThemeTokens,
+    theme_name: &str,
+    preset: BgPreset,
+    dim_pct: u8,
+    px_w: u32,
+    px_h: u32,
+) -> Result<Option<BackgroundSpec>, String> {
+    if preset.is_none() {
+        return Ok(None);
+    }
+    if px_w == 0 || px_h == 0 {
+        return Err("background canvas is empty".to_string());
+    }
+    let px_w = px_w
+        .min(MAX_BACKGROUND_PX)
+        .min(super::bg_presets::MAX_PRESET_SIDE);
+    let px_h = px_h
+        .min(MAX_BACKGROUND_PX)
+        .min(super::bg_presets::MAX_PRESET_SIDE);
+    let path = ensure_preset_cached_with_theme(
+        cache_dir, theme, theme_name, preset, dim_pct, px_w, px_h,
+    )?;
+    Ok(Some(BackgroundSpec {
+        image: path.to_string_lossy().into_owned(),
+        fit: BackgroundFit::Cover,
+        scale: 1.0,
+        x: 0.0,
+        y: 0.0,
+        // Dim is baked into the preset PNG; the engine must not dim again.
+        dim: 0.0,
+    }))
 }
 
 /// Cached transcode for one request.
@@ -1062,5 +1156,161 @@ mod tests {
         let added = String::from_utf8_lossy(&sink[before..]).into_owned();
         assert!(added.contains(&format!("a=d,d=i,i={}", engine.image_id())));
         assert!(!added.contains("d=A"));
+    }
+
+    #[test]
+    fn preset_background_spec_feeds_the_existing_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        let walls = dir.path().join("backgrounds");
+        let cache = walls.join(".kitty");
+        // None preset -> no spec, nothing cached.
+        assert!(preset_background_spec(&cache, "paper", BgPreset::None, 50, 64, 32)
+            .unwrap()
+            .is_none());
+        assert!(!cache.exists());
+
+        // Stage preset -> absolute cached PNG + a spec the engine accepts as-is.
+        let spec = preset_background_spec(&cache, "paper", BgPreset::Spot, 50, 64, 32)
+            .unwrap()
+            .expect("spotlight spec");
+        assert_eq!(spec.fit, BackgroundFit::Cover);
+        assert_eq!(spec.scale, 1.0);
+        assert_eq!((spec.x, spec.y), (0.0, 0.0));
+        assert_eq!(spec.dim, 0.0, "dim is baked into the preset PNG");
+        let path = PathBuf::from(&spec.image);
+        assert!(path.is_absolute(), "spec image must be an absolute path: {}", spec.image);
+        assert!(path.is_file());
+        assert!(spec.image.contains("bgpreset-"), "preset cache file: {}", spec.image);
+        let bytes = fs::read(&path).unwrap();
+        assert!(valid_cached_png(&bytes, 64, 32));
+
+        // The existing engine uploads it once and reuses the placement on the
+        // next unchanged frame (imported-image semantics untouched).
+        let mut engine = BackgroundEngine::new(
+            Protocol::Kitty,
+            cache.clone(),
+            walls.clone(),
+            0x10000,
+            None,
+        );
+        let want = BackgroundWant {
+            spec: Some(&spec),
+            cols: 8,
+            rows: 4,
+            cell_w: 8,
+            cell_h: 8,
+            z_cover: Some(-1_100_000_000),
+        };
+        let mut sink = Vec::new();
+        let first = engine.sync(&mut sink, Some(&want), Instant::now()).unwrap();
+        assert_eq!(first.outcome, BackgroundOutcome::Placed);
+        assert!(first.bytes > 0);
+        assert!(first.notice.is_none());
+        let mark = sink.len();
+        let second = engine.sync(&mut sink, Some(&want), Instant::now()).unwrap();
+        assert_eq!(second.outcome, BackgroundOutcome::Unchanged);
+        assert_eq!(second.bytes, 0);
+        assert_eq!(sink.len(), mark);
+
+        // Empty canvas is an ordinary error for a drawable preset.
+        assert!(preset_background_spec(&cache, "paper", BgPreset::Spot, 50, 0, 32).is_err());
+    }
+
+    #[test]
+    fn preset_background_spec_with_theme_uses_loaded_tokens_and_keeps_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("backgrounds").join(".kitty");
+        let builtin_paper = crate::theme::builtin("paper").unwrap();
+        let mut custom_paper = builtin_paper.clone();
+        custom_paper.override_rgb(crate::theme::TokenId::AccentSecondary, [0x12, 0x34, 0x56]);
+
+        let custom = preset_background_spec_with_theme(
+            &cache,
+            &custom_paper,
+            "paper",
+            BgPreset::Yun,
+            35,
+            64,
+            32,
+        )
+        .unwrap()
+        .expect("custom theme spec");
+        let custom_path = PathBuf::from(&custom.image);
+        assert!(custom_path.is_file());
+        assert_eq!(
+            custom_path,
+            crate::tui::bg_presets::preset_cache_path_with_theme(
+                &cache,
+                &custom_paper,
+                "paper",
+                BgPreset::Yun,
+                35,
+                64,
+                32,
+            )
+        );
+        assert_eq!(
+            fs::read(&custom_path).unwrap(),
+            crate::tui::bg_presets::preset_png_bytes(
+                &custom_paper,
+                "paper",
+                BgPreset::Yun,
+                35,
+                64,
+                32,
+            )
+            .unwrap(),
+            "cached PNG is rendered with the loaded tokens"
+        );
+        // Same theme name but different tokens -> distinct cache entry.
+        let builtin = preset_background_spec(&cache, "paper", BgPreset::Yun, 35, 64, 32)
+            .unwrap()
+            .expect("builtin spec");
+        assert_ne!(PathBuf::from(&builtin.image), custom_path);
+
+        // Unknown theme names still fall back to the midnight tokens through
+        // the built-in entry point; the explicit-tokens entry point renders
+        // with whatever tokens the caller loaded.
+        let unknown = preset_background_spec(&cache, "no-such-theme", BgPreset::Yun, 35, 64, 32)
+            .unwrap()
+            .expect("fallback spec");
+        let unknown_path = PathBuf::from(&unknown.image);
+        assert!(unknown_path.is_file());
+        let fallback_tokens = crate::tui::bg_presets::theme_tokens_for_name("no-such-theme");
+        assert_eq!(
+            unknown_path,
+            crate::tui::bg_presets::preset_cache_path_with_theme(
+                &cache,
+                &fallback_tokens,
+                "no-such-theme",
+                BgPreset::Yun,
+                35,
+                64,
+                32,
+            )
+        );
+
+        // None preset / empty canvas contracts match preset_background_spec.
+        assert!(preset_background_spec_with_theme(
+            &cache,
+            &custom_paper,
+            "paper",
+            BgPreset::None,
+            35,
+            64,
+            32,
+        )
+        .unwrap()
+        .is_none());
+        assert!(preset_background_spec_with_theme(
+            &cache,
+            &custom_paper,
+            "paper",
+            BgPreset::Yun,
+            35,
+            0,
+            32,
+        )
+        .is_err());
     }
 }

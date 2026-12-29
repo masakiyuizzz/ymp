@@ -2,7 +2,7 @@
 //! temporary home directory and temporary Unix sockets; nothing touches the
 //! real HOME/state and no sound card is needed.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -14,9 +14,15 @@ use std::time::{Duration, Instant};
 
 use crate::config::{Config, Paths};
 use crate::core::{PlaybackOrder, Repeat, Track};
+use crate::online::{
+    self as worker, AuthSnapshot, AuthState, CachedAudio, Command as WorkerCommand, DownloadResult,
+    Progress, ProviderError as WorkerError, Quality as WorkerQuality, Response as WorkerResponse,
+    TransferKind, TransferStage,
+};
 
 use super::backend::{absolutize, BackendCommand, BackendEvent, BackendEventTx, SessionBackend};
-use super::client::{ClientError, SessionClient};
+use super::client::{online_timeout_for, ClientError, SessionClient};
+use super::online::{FakeOnlineControl, FakeOnlineFactory};
 use super::protocol::*;
 use super::runtime::{
     daemon_args, daemon_command, ensure_daemon_session, run_daemon_session_with_options,
@@ -188,6 +194,18 @@ impl Env {
         let options = options.with_backend(self.backend.clone());
         SessionServer::start(options).unwrap()
     }
+
+    fn start_with_fake_online(
+        &self,
+        session: &str,
+        config: Config,
+        factory: FakeOnlineFactory,
+    ) -> SessionServer {
+        let options = ServerOptions::new(self.paths.clone(), session, config)
+            .with_backend(self.backend.clone())
+            .with_fake_online(factory);
+        SessionServer::start(options).unwrap()
+    }
 }
 
 fn ctl(env: &Env, session: &str) -> SessionClient {
@@ -206,6 +224,13 @@ fn expect_status(result: Result<RpcResult, ClientError>) -> StatusSnapshot {
 }
 
 fn expect_rpc_err(result: Result<RpcResult, ClientError>) -> RpcError {
+    match result {
+        Err(ClientError::Rpc(error)) => error,
+        other => panic!("expected RPC error, got {other:?}"),
+    }
+}
+
+fn expect_worker_rpc_err<T: std::fmt::Debug>(result: Result<T, ClientError>) -> RpcError {
     match result {
         Err(ClientError::Rpc(error)) => error,
         other => panic!("expected RPC error, got {other:?}"),
@@ -789,7 +814,7 @@ fn command_semantics_and_exit_codes() {
     assert!(empty.track.is_none());
     assert_eq!(empty.queue_len, 0);
     assert_eq!(empty.queue_pos, None);
-    assert_eq!(empty.volume, 80);
+    assert_eq!(empty.volume, 70, "default [playback] volume is 70");
     assert_eq!(empty.order, PlaybackOrder::Seq);
     assert_eq!(empty.repeat, Repeat::Off);
     assert_eq!(empty.ui_clients, 0);
@@ -1071,6 +1096,101 @@ fn command_semantics_and_exit_codes() {
         BackendCommand::Load { autoplay: false, .. }
     )));
 
+    server.stop();
+}
+
+// ---------------------------------------------------------------------------
+// Equalizer RPC (runtime wiring)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn set_equalizer_forwards_validated_snapshot_without_writing_config() {
+    let env = env();
+    let config = env.config(0, true, 10);
+    let mut server = env.start("eq", config);
+    let mut c = ctl(&env, "eq");
+    env.backend.clear_commands();
+
+    let dto = EqualizerDto {
+        enabled: true,
+        preset: "rock".into(),
+        preamp_db: -1.5,
+        bands_db: [3.0, 2.5, 1.5, 0.0, -1.0, -1.0, 0.5, 2.0, 3.0, 3.5],
+    };
+    let applied = c.set_equalizer(&dto).unwrap();
+    assert_eq!(applied, dto);
+    assert!(env.backend.has_command(|cmd| matches!(
+        cmd,
+        BackendCommand::SetEqualizer(settings)
+            if settings.enabled
+                && settings.preset == crate::config::EqualizerPreset::Rock
+                && settings.preamp_db == -1.5
+                && settings.bands_db == dto.bands_db
+    )));
+    // Runtime-only: the daemon never persists the equalizer to config.toml.
+    assert!(
+        !env.paths.config_file().exists(),
+        "set_equalizer must not write config.toml"
+    );
+
+    // Raw request returns the same typed result variant (echoed snapshot).
+    match c
+        .request(RpcCommand::SetEqualizer {
+            equalizer: dto.clone(),
+        })
+        .unwrap()
+    {
+        RpcResult::Equalizer(value) => assert_eq!(value, dto),
+        other => panic!("expected equalizer result, got {other:?}"),
+    }
+
+    // Invalid snapshots are rejected with invalid_argument before reaching
+    // the backend (nothing is applied on the engine).
+    env.backend.clear_commands();
+    let invalid = [
+        EqualizerDto {
+            preset: "metal".into(),
+            ..dto.clone()
+        },
+        EqualizerDto {
+            preamp_db: 12.5,
+            ..dto.clone()
+        },
+        EqualizerDto {
+            preamp_db: -12.5,
+            ..dto.clone()
+        },
+        EqualizerDto {
+            bands_db: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -12.01],
+            ..dto.clone()
+        },
+    ];
+    for bad in invalid {
+        let error = expect_rpc_err(c.request(RpcCommand::SetEqualizer {
+            equalizer: bad.clone(),
+        }));
+        assert_eq!(error.code, ErrorCode::InvalidArgument, "{bad:?}");
+        assert_eq!(error.exit_code(), exit_code::USAGE);
+        // The client helper surfaces the same RPC error.
+        match c.set_equalizer(&bad) {
+            Err(ClientError::Rpc(error)) => {
+                assert_eq!(error.code, ErrorCode::InvalidArgument, "{bad:?}");
+            }
+            other => panic!("expected RPC error, got {other:?}"),
+        }
+    }
+    assert!(
+        !env.backend
+            .commands()
+            .iter()
+            .any(|cmd| matches!(cmd, BackendCommand::SetEqualizer(_))),
+        "invalid equalizer requests must not reach the backend"
+    );
+    assert!(!env.paths.config_file().exists());
+
+    // The session stays healthy after rejected requests.
+    let status = expect_status(c.request(RpcCommand::Status { json: true }));
+    assert_eq!(status.state, PlaybackState::Stopped);
     server.stop();
 }
 
@@ -1524,7 +1644,7 @@ fn idle_exit_requires_no_ui_and_not_playing() {
     assert_eq!(snapshot.now.as_deref(), Some(env.path_string(&a).as_str()));
     assert_eq!(snapshot.queue_pos, Some(0));
     assert_eq!(snapshot.position_ms, 4200);
-    assert_eq!(snapshot.volume, 80);
+    assert_eq!(snapshot.volume, 70, "default [playback] volume is 70");
     assert!(!snapshot.updated_at.is_empty());
 }
 
@@ -1735,6 +1855,7 @@ fn snapshot_restore_prunes_missing_files_and_clamps_position() {
         volume: 65,
         muted: true,
         updated_at: "2026-12-24T23:00:00Z".into(),
+        remote_tracks: Default::default(),
     };
     write_snapshot(&env, "restore", &snapshot);
     fs::remove_file(&c).unwrap();
@@ -1809,6 +1930,7 @@ fn snapshot_restore_handles_missing_current_autoplay_and_disabled_resume() {
         volume: 70,
         muted: false,
         updated_at: String::new(),
+        remote_tracks: Default::default(),
     };
     write_snapshot(&env, "missing_now", &snapshot);
     fs::remove_file(&c).unwrap();
@@ -1841,6 +1963,7 @@ fn snapshot_restore_handles_missing_current_autoplay_and_disabled_resume() {
         volume: 55,
         muted: false,
         updated_at: String::new(),
+        remote_tracks: Default::default(),
     };
     write_snapshot(&env, "autoplay", &autoplay_snapshot);
     let mut config = env.config(0, true, 10);
@@ -1871,6 +1994,7 @@ fn snapshot_restore_handles_missing_current_autoplay_and_disabled_resume() {
         volume: 42,
         muted: true,
         updated_at: String::new(),
+        remote_tracks: Default::default(),
     };
     write_snapshot(&env, "noresume", &resume_snapshot);
     let mut config = env.config(0, true, 10);
@@ -1880,7 +2004,7 @@ fn snapshot_restore_handles_missing_current_autoplay_and_disabled_resume() {
     let status = expect_status(client.request(RpcCommand::Status { json: true }));
     assert_eq!(status.state, PlaybackState::Stopped);
     assert_eq!(status.queue_len, 0);
-    assert_eq!(status.volume, 80);
+    assert_eq!(status.volume, 70, "default [playback] volume is 70");
     assert!(!status.muted);
     assert!(server.startup_notices().is_empty());
     drop(client);
@@ -1897,7 +2021,7 @@ fn snapshot_restore_handles_missing_current_autoplay_and_disabled_resume() {
     let status = expect_status(client.request(RpcCommand::Status { json: true }));
     assert_eq!(status.state, PlaybackState::Stopped);
     assert_eq!(status.queue_len, 0);
-    assert_eq!(status.volume, 80);
+    assert_eq!(status.volume, 70, "default [playback] volume is 70");
     assert!(server.startup_notices().is_empty());
     drop(client);
     server.stop();
@@ -1932,7 +2056,7 @@ fn corrupt_or_old_snapshot_is_backed_up_and_session_still_starts() {
     let status = expect_status(client.request(RpcCommand::Status { json: true }));
     assert_eq!(status.state, PlaybackState::Stopped);
     assert_eq!(status.queue_len, 0);
-    assert_eq!(status.volume, 80);
+    assert_eq!(status.volume, 70, "default [playback] volume is 70");
     drop(client);
     server.stop();
 
@@ -1950,7 +2074,7 @@ fn corrupt_or_old_snapshot_is_backed_up_and_session_still_starts() {
     assert!(!state_path.exists());
     let mut client = ctl(&env, "default");
     let status = expect_status(client.request(RpcCommand::Status { json: true }));
-    assert_eq!(status.volume, 80);
+    assert_eq!(status.volume, 70, "default [playback] volume is 70");
     drop(client);
     server.stop();
 }
@@ -1971,7 +2095,7 @@ fn debounced_and_periodic_autosave_write_snapshots() {
     );
     let snap = snapshot_of(&env1, "debounce").unwrap();
     assert_eq!(snap.now.as_deref(), Some(env1.path_string(&a).as_str()));
-    assert_eq!(snap.volume, 80);
+    assert_eq!(snap.volume, 70, "default [playback] volume is 70");
 
     ack(&mut c, RpcCommand::Volume { value: VolumeSpec::set(45) });
     assert!(
@@ -1993,7 +2117,7 @@ fn debounced_and_periodic_autosave_write_snapshots() {
     );
     let snap = snapshot_of(&env2, "periodic").unwrap();
     assert_eq!(snap.version, SNAPSHOT_VERSION);
-    assert_eq!(snap.volume, 80);
+    assert_eq!(snap.volume, 70, "default [playback] volume is 70");
     assert!(snap.queue.is_empty());
     server2.stop();
 }
@@ -2501,4 +2625,2543 @@ fn ensure_daemon_detects_running_session_and_builds_detached_command() {
         );
         server.stop();
     }
+
+
+#[test]
+fn protocol_v2_rejects_v1_clients_and_requests() {
+    let env = env();
+    let config = env.config(0, true, 10);
+    let _server = env.start("v2", config);
+
+    // A v1 hello (both envelope v and protocol) is rejected.
+    let mut raw = RawClient::connect(&env, "v2");
+    raw.send(&ClientMessage::Hello(ClientHello {
+        v: 1,
+        protocol: 1,
+        app_version: "0.0.2".into(),
+        role: ClientRole::Ctl,
+    }));
+    match raw.recv() {
+        ServerMessage::HelloError(error) => {
+            assert_eq!(error.error.code, ErrorCode::ProtocolMismatch);
+            assert_eq!(error.protocol, PROTOCOL_VERSION);
+            assert_eq!(error.protocol, 2);
+            assert!(error.error.message.contains("protocol 1"), "{}", error.error.message);
+        }
+        other => panic!("expected hello_error, got {other:?}"),
+    }
+
+    // After a valid v2 hello, a v1 request envelope is refused per request.
+    let mut raw = RawClient::connect(&env, "v2");
+    raw.send(&ClientMessage::Hello(ClientHello {
+        v: PROTOCOL_VERSION,
+        protocol: PROTOCOL_VERSION,
+        app_version: APP_VERSION.into(),
+        role: ClientRole::Ctl,
+    }));
+    match raw.recv() {
+        ServerMessage::HelloOk(hello) => assert_eq!(hello.protocol, 2),
+        other => panic!("expected hello_ok, got {other:?}"),
+    }
+    raw.send(&serde_json::json!({"type": "request", "v": 1, "id": 9, "cmd": "status", "json": true}));
+    match raw.recv() {
+        ServerMessage::Response(response) => {
+            assert!(!response.ok);
+            assert_eq!(response.id, Some(9));
+            assert_eq!(response.error.unwrap().code, ErrorCode::ProtocolMismatch);
+        }
+        other => panic!("expected response, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Online provider integration (protocol v2)
+// ---------------------------------------------------------------------------
+
+fn online_config(env: &Env, enabled: bool) -> Config {
+    let mut config = env.config(0, true, 10);
+    config.providers.netease.enabled = enabled;
+    config.providers.netease.cache.directory = env
+        .dir
+        .path()
+        .join("cache")
+        .to_string_lossy()
+        .into_owned();
+    config.providers.netease.download.directory = env
+        .dir
+        .path()
+        .join("downloads")
+        .to_string_lossy()
+        .into_owned();
+    config
+}
+
+fn seed_cached_audio(env: &Env, id: i64, quality: &str, ext: &str) -> PathBuf {
+    let dir = env
+        .dir
+        .path()
+        .join("cache")
+        .join("netease")
+        .join("audio")
+        .join(id.to_string());
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("{quality}.{ext}"));
+    fs::write(&path, b"fake cached audio").unwrap();
+    path
+}
+
+fn online_track(id: i64, title: &str, duration_ms: u64) -> OnlineTrackDto {
+    OnlineTrackDto {
+        id,
+        title: title.to_string(),
+        artists: vec![OnlineArtistDto {
+            id: 1,
+            name: "Remote Artist".into(),
+            avatar_url: None,
+        }],
+        album: Some(OnlineAlbumRefDto {
+            id: 2,
+            name: "Remote Album".into(),
+            cover_url: None,
+        }),
+        duration_ms,
+        ..OnlineTrackDto::default()
+    }
+}
+
+fn write_auth_file(env: &Env) {
+    let auth_path = env.paths.config_root().join("providers/netease/auth.json");
+    let file = crate::online::auth::AuthFile::new(
+        "MUSIC_U=abc; __csrf=def",
+        "dev-1",
+        worker::AccountSummary {
+            uid: Some(42),
+            nickname: Some("Tester".into()),
+            avatar_url: None,
+            vip: None,
+        },
+    );
+    crate::online::auth::save_auth(&auth_path, &file).unwrap();
+}
+
+fn logged_in_snapshot() -> AuthSnapshot {
+    AuthSnapshot {
+        enabled: true,
+        state: AuthState::LoggedIn(worker::AccountSummary {
+            uid: Some(42),
+            nickname: Some("Tester".into()),
+            avatar_url: None,
+            vip: None,
+        }),
+    }
+}
+
+fn wait_for_worker_command<F: Fn(&WorkerCommand) -> bool>(
+    control: &FakeOnlineControl,
+    timeout: Duration,
+    predicate: F,
+) -> (u64, WorkerCommand) {
+    let mut found: Option<(u64, WorkerCommand)> = None;
+    let ok = wait_until(timeout, || {
+        if let Some(pair) = control
+            .commands()
+            .into_iter()
+            .find(|(_, command)| predicate(command))
+        {
+            found = Some(pair);
+            true
+        } else {
+            false
+        }
+    });
+    assert!(
+        ok,
+        "expected worker command was not observed; saw {:?}",
+        control.commands()
+    );
+    found.expect("worker command")
+}
+
+/// Start the fake worker through a real async RPC (refresh account) answered
+/// with a logged-in snapshot, so worker-running paths can be tested offline.
+fn start_fake_worker(env: &Env, session: &str, control: &FakeOnlineControl) {
+    let paths = env.paths.clone();
+    let session_name = session.to_string();
+    let handle = thread::spawn(move || {
+        let mut client = SessionClient::connect_ctl(&paths, &session_name).unwrap();
+        client.online_refresh_account()
+    });
+    let (request_id, _) = wait_for_worker_command(control, Duration::from_secs(2), |command| {
+        matches!(command, WorkerCommand::RefreshAccount)
+    });
+    assert!(control.respond(request_id, Ok(WorkerResponse::Auth(logged_in_snapshot()))));
+    let auth = handle.join().unwrap().expect("refresh account response");
+    assert!(auth.enabled);
+}
+
+fn seed_cached_audio_with_meta(
+    env: &Env,
+    id: i64,
+    quality: &str,
+    ext: &str,
+    bytes: &[u8],
+) -> (PathBuf, PathBuf) {
+    let dir = env
+        .dir
+        .path()
+        .join("cache")
+        .join("netease")
+        .join("audio")
+        .join(id.to_string());
+    fs::create_dir_all(&dir).unwrap();
+    let audio = dir.join(format!("{quality}.{ext}"));
+    fs::write(&audio, bytes).unwrap();
+    let meta = dir.join("meta.json");
+    fs::write(&meta, b"{}").unwrap();
+    (audio, meta)
+}
+
+#[test]
+fn online_disabled_starts_no_worker_and_local_commands_still_work() {
+    let env = env();
+    let a = env.track("a.flac", "A", 10_000);
+    let config = online_config(&env, false);
+    let mut server = env.start("online_off", config);
+    let mut c = ctl(&env, "online_off");
+    env.backend.clear_commands();
+
+    let status = c.online_status().unwrap();
+    assert!(!status.enabled);
+    assert!(!status.worker_started);
+    assert_eq!(status.requests_sent, 0);
+    assert_eq!(status.quality, OnlineQuality::Hires);
+    assert_eq!(status.auth.state, OnlineAuthState::LoggedOut);
+    assert!(status.prefetch_next);
+    assert_eq!(
+        status.cache_directory,
+        env.dir.path().join("cache").to_string_lossy()
+    );
+
+    let auth = c.online_auth_state().unwrap();
+    assert!(!auth.enabled);
+    assert_eq!(auth.state, OnlineAuthState::LoggedOut);
+
+    // Catalog request is refused at the gate without creating the worker.
+    let error = expect_rpc_err(c.request(RpcCommand::OnlineSearch {
+        query: "jazz".into(),
+        kind: OnlineSearchKind::Song,
+        limit: 10,
+        offset: 0,
+    }));
+    assert_eq!(error.code, ErrorCode::OnlineDisabled);
+    // Cache-miss cache request likewise.
+    let error = expect_rpc_err(c.request(RpcCommand::OnlineCacheAudio {
+        track_id: 5,
+        quality: None,
+        track: None,
+    }));
+    assert_eq!(error.code, ErrorCode::OnlineDisabled);
+    // QR poll without a running worker is rejected locally.
+    let error = expect_rpc_err(c.request(RpcCommand::OnlineLoginQrPoll {
+        key: SecretString::new("k"),
+    }));
+    assert_eq!(error.code, ErrorCode::InvalidState);
+    let status = c.online_status().unwrap();
+    assert!(!status.worker_started);
+    assert_eq!(status.requests_sent, 0);
+    assert!(
+        !env.backend.commands().iter().any(|cmd| matches!(
+            cmd,
+            BackendCommand::Load { .. } | BackendCommand::SetNext { track: Some(_) }
+        )),
+        "read-only/gate-rejected online requests must not drive playback"
+    );
+
+    // Remote play without cache resolves to a structured failure: queue kept,
+    // paused, never auto-skipped, no worker/network, no backend load.
+    let played = c
+        .online_play(
+            OnlineQueueAction::Replace,
+            vec![online_track(555, "Remote 555", 2000)],
+            None,
+            true,
+        )
+        .unwrap();
+    assert_eq!(played.added, 1);
+    assert_eq!(played.queue_len, 1);
+    assert!(played.started);
+    assert!(wait_for_event(&mut c, Duration::from_secs(1), |event| {
+        matches!(&event.kind, SessionEventKind::OnlineNotice(n) if n.code == "not_enabled" && n.track_id == Some(555))
+    })
+    .is_some());
+    let status = c.status().unwrap();
+    assert_eq!(status.state, PlaybackState::Paused);
+    assert!(!status.buffering);
+    assert_eq!(status.queue_len, 1);
+    assert_eq!(status.queue_pos, Some(0));
+    let track = status.track.unwrap();
+    assert_eq!(track.path, "online://netease/song/555");
+    assert_eq!(track.title, "Remote 555");
+    assert!(
+        !env.backend
+            .commands()
+            .iter()
+            .any(|cmd| matches!(cmd, BackendCommand::Load { .. })),
+        "remote uncached track must not be loaded into the backend"
+    );
+    assert!(server.status().is_some());
+
+    // Local playback is completely unaffected.
+    play_paths(&mut c, &[a.clone()]);
+    let status = c.status().unwrap();
+    assert_eq!(status.state, PlaybackState::Playing);
+    assert_eq!(status.queue_len, 1);
+    assert!(env
+        .backend
+        .has_command(|cmd| matches!(cmd, BackendCommand::Load { track, .. } if track.path == a)));
+    // Still no online worker after local operations.
+    let status = c.online_status().unwrap();
+    assert!(!status.worker_started);
+    assert_eq!(status.requests_sent, 0);
+    server.stop();
+}
+
+#[test]
+fn online_play_merges_reorders_and_keeps_queue_on_failures() {
+    let env = env();
+    let config = online_config(&env, false);
+    seed_cached_audio(&env, 700, "hires", "flac");
+    let mut server = env.start("online_queue", config);
+    let mut c = ctl(&env, "online_queue");
+
+    let played = c
+        .online_play(
+            OnlineQueueAction::Replace,
+            vec![
+                online_track(700, "Seed", 2000),
+                online_track(701, "Missing", 3000),
+            ],
+            Some(0),
+            true,
+        )
+        .unwrap();
+    assert_eq!((played.added, played.queue_len, played.queue_pos), (2, 2, Some(0)));
+    assert!(played.started);
+    let status = c.status().unwrap();
+    assert_eq!(status.state, PlaybackState::Playing);
+    assert_eq!(status.track.as_ref().unwrap().path, "online://netease/song/700");
+    assert_eq!(status.track.as_ref().unwrap().title, "Seed");
+    let cached_700 = env.dir.path().join("cache/netease/audio/700/hires.flac");
+    assert!(env.backend.has_command(|cmd| matches!(
+        cmd,
+        BackendCommand::LoadCached { track, cached_path, autoplay: true, position_ms: 0 }
+            if track.path == Path::new("online://netease/song/700")
+                && *cached_path == cached_700
+    )));
+    // Cached current: no worker/network.
+    let online = c.online_status().unwrap();
+    assert!(!online.worker_started);
+    assert_eq!(online.requests_sent, 0);
+
+    let queue = c.queue_snapshot().unwrap();
+    let paths: Vec<&str> = queue.items.iter().map(|i| i.track.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        vec!["online://netease/song/700", "online://netease/song/701"]
+    );
+
+    // Next inserts right after the current track; nothing reloads.
+    env.backend.clear_commands();
+    let inserted = c
+        .online_play(
+            OnlineQueueAction::Next,
+            vec![online_track(702, "Inserted", 1000)],
+            None,
+            true,
+        )
+        .unwrap();
+    assert_eq!(
+        (inserted.added, inserted.queue_len, inserted.queue_pos, inserted.started),
+        (1, 3, Some(0), false)
+    );
+    let queue = c.queue_snapshot().unwrap();
+    let paths: Vec<&str> = queue.items.iter().map(|i| i.track.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        vec![
+            "online://netease/song/700",
+            "online://netease/song/702",
+            "online://netease/song/701"
+        ]
+    );
+    assert_eq!(c.status().unwrap().state, PlaybackState::Playing);
+    assert!(
+        !env.backend
+            .commands()
+            .iter()
+            .any(|cmd| matches!(cmd, BackendCommand::Load { .. })),
+        "Next while playing must not reload the current track"
+    );
+
+    let appended = c
+        .online_play(
+            OnlineQueueAction::Append,
+            vec![online_track(703, "Appended", 500)],
+            None,
+            false,
+        )
+        .unwrap();
+    assert_eq!((appended.queue_len, appended.queue_pos, appended.started), (4, Some(0), false));
+    let queue = c.queue_snapshot().unwrap();
+    let paths: Vec<&str> = queue.items.iter().map(|i| i.track.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        vec![
+            "online://netease/song/700",
+            "online://netease/song/702",
+            "online://netease/song/701",
+            "online://netease/song/703"
+        ]
+    );
+
+    // Reorder/edit works on remote items like any other queue entry.
+    ack(&mut c, RpcCommand::Queue {
+        action: QueueAction::Move { from: 3, to: 1 },
+    });
+    let queue = c.queue_snapshot().unwrap();
+    let paths: Vec<&str> = queue.items.iter().map(|i| i.track.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        vec![
+            "online://netease/song/700",
+            "online://netease/song/703",
+            "online://netease/song/702",
+            "online://netease/song/701"
+        ]
+    );
+
+    // Jumping to an uncached remote item fails cleanly (disabled provider):
+    // paused, queue kept, structured notice, no auto skip.
+    c.drain_events();
+    ack(&mut c, RpcCommand::Queue {
+        action: QueueAction::Play { index: 1 },
+    });
+    assert!(wait_for_event(&mut c, Duration::from_secs(1), |event| {
+        matches!(&event.kind, SessionEventKind::OnlineNotice(n) if n.code == "not_enabled" && n.track_id == Some(703))
+    })
+    .is_some());
+    let status = c.status().unwrap();
+    assert_eq!(status.state, PlaybackState::Paused);
+    assert!(!status.buffering);
+    assert_eq!(status.queue_len, 4);
+    assert_eq!(status.queue_pos, Some(1));
+    assert_eq!(status.track.as_ref().unwrap().path, "online://netease/song/703");
+
+    // Manual next still moves to the following (also uncached) remote item.
+    env.backend.clear_commands();
+    ack(&mut c, RpcCommand::Next);
+    let status = c.status().unwrap();
+    assert_eq!(status.queue_pos, Some(2));
+    assert_eq!(status.track.as_ref().unwrap().path, "online://netease/song/702");
+    assert_eq!(status.state, PlaybackState::Paused);
+    assert!(!env.backend.commands().iter().any(|cmd| matches!(cmd, BackendCommand::Load { .. })));
+    // Walking back reaches the cached item and plays it offline again.
+    ack(&mut c, RpcCommand::Prev);
+    assert_eq!(c.status().unwrap().queue_pos, Some(1));
+    ack(&mut c, RpcCommand::Prev);
+    let status = c.status().unwrap();
+    assert_eq!(status.queue_pos, Some(0));
+    assert_eq!(status.state, PlaybackState::Playing);
+    let cached_700 = env.dir.path().join("cache/netease/audio/700/hires.flac");
+    assert!(env.backend.has_command(|cmd| matches!(
+        cmd,
+        BackendCommand::LoadCached { track, cached_path, .. }
+            if track.path == Path::new("online://netease/song/700")
+                && *cached_path == cached_700
+    )));
+    server.stop();
+}
+
+#[test]
+fn remote_snapshot_restore_plays_cached_offline_and_keeps_uncached_queued() {
+    let env = env();
+    let a = env.track("a.flac", "A", 10_000);
+    let cached_uri = "online://netease/song/700";
+    let uncached_uri = "online://netease/song/701";
+    seed_cached_audio(&env, 700, "hires", "flac");
+    let mut cached_track = Track::new(cached_uri)
+        .with_title("Cached Remote")
+        .with_duration_ms(4000);
+    cached_track.artist = "Remote Artist".into();
+    let mut uncached_track = Track::new(uncached_uri)
+        .with_title("Uncached Remote")
+        .with_duration_ms(5000);
+    uncached_track.artist = "Remote Artist".into();
+    let mut remote_tracks = BTreeMap::new();
+    remote_tracks.insert(cached_uri.to_string(), cached_track.clone());
+    remote_tracks.insert(uncached_uri.to_string(), uncached_track.clone());
+    let snapshot = SessionSnapshot {
+        version: SNAPSHOT_VERSION,
+        library_roots: vec![],
+        queue: vec![
+            env.path_string(&a),
+            cached_uri.to_string(),
+            uncached_uri.to_string(),
+        ],
+        queue_pos: Some(1),
+        order: PlaybackOrder::Seq,
+        repeat: Repeat::Off,
+        now: Some(cached_uri.to_string()),
+        position_ms: 1500,
+        volume: 70,
+        muted: false,
+        updated_at: String::new(),
+        remote_tracks: remote_tracks.clone(),
+    };
+    write_snapshot(&env, "remote_cached", &snapshot);
+    let mut server = env.start("remote_cached", online_config(&env, false));
+    let mut c = ctl(&env, "remote_cached");
+    let status = c.status().unwrap();
+    assert_eq!(status.state, PlaybackState::Paused);
+    assert_eq!(status.queue_len, 3);
+    assert_eq!(status.queue_pos, Some(1));
+    assert_eq!(status.position_ms, 1500);
+    let track = status.track.unwrap();
+    assert_eq!(track.path, cached_uri);
+    assert_eq!(track.title, "Cached Remote");
+    assert_eq!(track.duration_ms, 4000);
+    let cached_700 = env.dir.path().join("cache/netease/audio/700/hires.flac");
+    assert!(env.backend.has_command(|cmd| matches!(
+        cmd,
+        BackendCommand::LoadCached { track, cached_path, position_ms: 1500, autoplay: false }
+            if track.path == Path::new(cached_uri)
+                && track.title == "Cached Remote"
+                && *cached_path == cached_700
+    )));
+    let online = c.online_status().unwrap();
+    assert!(!online.worker_started);
+    assert_eq!(online.requests_sent, 0);
+    let queue = c.queue_snapshot().unwrap();
+    assert_eq!(queue.items[2].track.title, "Uncached Remote");
+    drop(c);
+    server.stop();
+    let saved = snapshot_of(&env, "remote_cached").unwrap();
+    assert_eq!(
+        saved.queue,
+        vec![
+            env.path_string(&a),
+            cached_uri.to_string(),
+            uncached_uri.to_string()
+        ]
+    );
+    assert_eq!(saved.now.as_deref(), Some(cached_uri));
+    assert_eq!(saved.remote_tracks.len(), 2);
+    assert_eq!(saved.remote_tracks.get(cached_uri).unwrap().title, "Cached Remote");
+    assert_eq!(saved.remote_tracks.get(uncached_uri).unwrap().title, "Uncached Remote");
+
+    // Uncached remote current: restored paused with a warning, entry kept,
+    // no Load, no worker; resuming retries and reports not_enabled.
+    let mut snapshot2 = snapshot.clone();
+    snapshot2.queue = vec![env.path_string(&a), uncached_uri.to_string()];
+    snapshot2.queue_pos = Some(1);
+    snapshot2.now = Some(uncached_uri.to_string());
+    snapshot2.position_ms = 1200;
+    snapshot2.remote_tracks = BTreeMap::from([(uncached_uri.to_string(), uncached_track.clone())]);
+    write_snapshot(&env, "remote_uncached", &snapshot2);
+    env.backend.clear_commands();
+    let mut server2 = env.start("remote_uncached", online_config(&env, false));
+    let notices = server2.startup_notices().to_vec();
+    assert!(
+        notices.iter().any(|n| {
+            n.kind == NoticeKind::Warning
+                && n.message.contains("not cached yet")
+                && n.message.contains("Uncached Remote")
+        }),
+        "{notices:?}"
+    );
+    let mut c2 = ctl(&env, "remote_uncached");
+    let status = c2.status().unwrap();
+    assert_eq!(status.state, PlaybackState::Paused);
+    assert_eq!(status.queue_len, 2);
+    assert_eq!(status.queue_pos, Some(1));
+    assert_eq!(status.track.as_ref().unwrap().title, "Uncached Remote");
+    assert_eq!(status.position_ms, 0);
+    assert!(!env.backend.commands().iter().any(|cmd| matches!(cmd, BackendCommand::Load { .. })));
+    let online = c2.online_status().unwrap();
+    assert!(!online.worker_started);
+    assert_eq!(online.requests_sent, 0);
+    // First attached client receives the pending startup notice.
+    let first = c2.next_event(Some(Duration::from_secs(1))).unwrap().unwrap();
+    assert!(matches!(&first.kind, SessionEventKind::Notice(n) if n.kind == NoticeKind::Warning && n.message.contains("not cached yet")));
+    // Resume: retries resolution, fails cleanly without skipping the item.
+    c2.drain_events();
+    ack(&mut c2, RpcCommand::Play {
+        paths: vec![],
+        autoplay: true,
+    });
+    assert!(wait_for_event(&mut c2, Duration::from_secs(1), |event| {
+        matches!(&event.kind, SessionEventKind::OnlineNotice(n) if n.code == "not_enabled" && n.track_id == Some(701))
+    })
+    .is_some());
+    let status = c2.status().unwrap();
+    assert_eq!(status.state, PlaybackState::Paused);
+    assert_eq!(status.queue_len, 2);
+    assert_eq!(status.queue_pos, Some(1));
+    assert_eq!(status.track.as_ref().unwrap().path, uncached_uri);
+    // Manual prev moves to the local track and plays it normally.
+    ack(&mut c2, RpcCommand::Prev);
+    let status = c2.status().unwrap();
+    assert_eq!(status.state, PlaybackState::Playing);
+    assert_eq!(status.queue_pos, Some(0));
+    assert_eq!(status.track.as_ref().unwrap().path, env.path_string(&a));
+    drop(c2);
+    server2.stop();
+}
+
+#[test]
+fn remote_playback_error_pauses_without_skipping_remote_entry() {
+    let env = env();
+    seed_cached_audio(&env, 800, "hires", "wav");
+    seed_cached_audio(&env, 801, "hires", "wav");
+    let mut server = env.start("remote_error", online_config(&env, false));
+    let mut c = ctl(&env, "remote_error");
+    let played = c
+        .online_play(
+            OnlineQueueAction::Replace,
+            vec![
+                online_track(800, "Remote A", 2000),
+                online_track(801, "Remote B", 2000),
+            ],
+            Some(0),
+            true,
+        )
+        .unwrap();
+    assert_eq!(played.queue_len, 2);
+    assert_eq!(c.status().unwrap().state, PlaybackState::Playing);
+    env.backend.clear_commands();
+    c.drain_events();
+    let failed_path = PathBuf::from("online://netease/song/800");
+    assert!(server.backend_events().send(BackendEvent::Error {
+        message: "playback error (decode): boom".into(),
+        track_error: true,
+        path: Some(failed_path.clone()),
+    }));
+    assert!(wait_for_event(&mut c, Duration::from_secs(2), |event| {
+        matches!(&event.kind, SessionEventKind::OnlineNotice(n) if n.code == "playback_error" && n.track_id == Some(800))
+    })
+    .is_some());
+    let status = c.status().unwrap();
+    assert_eq!(status.state, PlaybackState::Paused);
+    assert!(!status.buffering);
+    assert_eq!(status.queue_len, 2);
+    assert_eq!(status.queue_pos, Some(0));
+    assert_eq!(status.track.as_ref().unwrap().path, failed_path.to_string_lossy());
+    assert!(
+        !env.backend.commands().iter().any(|cmd| matches!(
+            cmd,
+            BackendCommand::Load { .. } | BackendCommand::LoadCached { .. }
+        )),
+        "remote failure must not auto-skip"
+    );
+    // Manual next advances to the next (cached) remote entry.
+    ack(&mut c, RpcCommand::Next);
+    let status = c.status().unwrap();
+    assert_eq!(status.queue_pos, Some(1));
+    assert_eq!(status.state, PlaybackState::Playing);
+    let cached_801 = env.dir.path().join("cache/netease/audio/801/hires.wav");
+    assert!(env.backend.has_command(|cmd| matches!(
+        cmd,
+        BackendCommand::LoadCached { track, cached_path, .. }
+            if track.path == Path::new("online://netease/song/801")
+                && *cached_path == cached_801
+    )));
+    server.stop();
+}
+
+#[test]
+fn online_auth_state_config_writeback_and_offline_logout() {
+    let env = env();
+    let config = online_config(&env, true);
+    let auth_path = env.paths.config_root().join("providers/netease/auth.json");
+    let file = crate::online::auth::AuthFile::new(
+        "MUSIC_U=abc; __csrf=def",
+        "dev-1",
+        crate::online::AccountSummary {
+            uid: Some(42),
+            nickname: Some("Tester".into()),
+            avatar_url: None,
+            vip: None,
+        },
+    );
+    crate::online::auth::save_auth(&auth_path, &file).unwrap();
+    let mut server = env.start("online_auth", config);
+    let mut c = ctl(&env, "online_auth");
+    let status = c.online_status().unwrap();
+    assert!(status.enabled);
+    assert!(!status.worker_started);
+    assert_eq!(status.requests_sent, 0);
+    match &status.auth.state {
+        OnlineAuthState::LoggedIn { account } => {
+            assert_eq!(account.uid, Some(42));
+            assert_eq!(account.nickname.as_deref(), Some("Tester"));
+        }
+        other => panic!("expected logged in, got {other:?}"),
+    }
+    let auth = c.online_auth_state().unwrap();
+    assert!(auth.enabled);
+    assert!(matches!(auth.state, OnlineAuthState::LoggedIn { .. }));
+    // Config write-back updates memory + file, never starts the worker.
+    let status = c.online_set_quality(OnlineQuality::Lossless).unwrap();
+    assert_eq!(status.quality, OnlineQuality::Lossless);
+    assert!(!status.worker_started);
+    let text = fs::read_to_string(env.paths.config_file()).unwrap();
+    assert!(text.contains("quality = \"lossless\""), "{text}");
+    c.drain_events();
+    let status = c.online_set_enabled(false).unwrap();
+    assert!(!status.enabled);
+    let text = fs::read_to_string(env.paths.config_file()).unwrap();
+    assert!(text.contains("enabled = false"), "{text}");
+    assert!(wait_for_event(&mut c, Duration::from_secs(1), |event| {
+        matches!(&event.kind, SessionEventKind::OnlineAuthChanged(a) if !a.enabled && matches!(a.state, OnlineAuthState::LoggedIn { .. }))
+    })
+    .is_some());
+    // Offline logout (worker not started) deletes credentials and stays local.
+    let auth = c.online_logout().unwrap();
+    assert!(!auth.enabled);
+    assert_eq!(auth.state, OnlineAuthState::LoggedOut);
+    assert!(!auth_path.exists());
+    let status = c.online_status().unwrap();
+    assert!(!status.enabled);
+    assert!(!status.worker_started);
+    assert_eq!(status.requests_sent, 0);
+    assert_eq!(status.auth.state, OnlineAuthState::LoggedOut);
+    server.stop();
+}
+
+#[test]
+fn online_cache_sweeps_work_offline_and_downloads_require_confirmation() {
+    let env = env();
+    let config = online_config(&env, false);
+    seed_cached_audio(&env, 900, "hires", "flac");
+    let downloads = env.dir.path().join("downloads/netease/Artist/Album");
+    fs::create_dir_all(&downloads).unwrap();
+    fs::write(downloads.join("song.flac"), b"download bytes").unwrap();
+    let mut server = env.start("online_cache", config);
+    let mut c = ctl(&env, "online_cache");
+    // Clearing downloads requires confirm = true.
+    let error = expect_rpc_err(c.request(RpcCommand::OnlineClearDownloads { confirm: false }));
+    assert_eq!(error.code, ErrorCode::InvalidArgument);
+    assert!(downloads.join("song.flac").exists());
+    let report = c.online_clear_downloads(true).unwrap();
+    assert_eq!(report.removed_files, 1);
+    assert!(!downloads.join("song.flac").exists());
+    assert!(
+        env.dir.path().join("cache/netease/audio/900/hires.flac").exists(),
+        "clearing downloads never touches cache"
+    );
+    // Cache clear protects the currently playing cached remote track.
+    c.online_play(
+        OnlineQueueAction::Replace,
+        vec![online_track(900, "Playing Cache", 2000)],
+        Some(0),
+        true,
+    )
+    .unwrap();
+    let report = c.online_clear_cache().unwrap();
+    assert_eq!(report.removed_files, 0);
+    assert!(report.skipped_active_files >= 1);
+    assert!(env.dir.path().join("cache/netease/audio/900/hires.flac").exists());
+    // Once stopped, clearing cache removes it.
+    ack(&mut c, RpcCommand::Stop);
+    let report = c.online_clear_cache().unwrap();
+    assert_eq!(report.removed_files, 1);
+    assert!(!env.dir.path().join("cache/netease/audio/900/hires.flac").exists());
+    let report = c.online_cleanup_cache().unwrap();
+    assert_eq!(report.removed_files, 0);
+    let status = c.online_status().unwrap();
+    assert!(!status.worker_started);
+    assert_eq!(status.requests_sent, 0);
+    server.stop();
+}
+
+#[test]
+fn online_cached_audio_lyrics_and_cover_are_served_without_worker() {
+    let env = env();
+    let config = online_config(&env, false);
+    let cache_dir = env.dir.path().join("cache");
+    let audio = seed_cached_audio(&env, 910, "hires", "flac");
+    let layout = crate::online::cache::CacheLayout::new(&cache_dir);
+    let payload = crate::online::LyricPayload {
+        lrc: Some("[00:00.00]hello".into()),
+        yrc: None,
+        tlyric: None,
+        ytlrc: None,
+    };
+    crate::online::cache::write_cached_lyrics(&layout, 910, &payload).unwrap();
+    let covers = cache_dir.join("netease/covers");
+    fs::create_dir_all(&covers).unwrap();
+    fs::write(covers.join("910.jpg"), b"jpeg bytes").unwrap();
+    let mut server = env.start("online_hits", config);
+    let mut c = ctl(&env, "online_hits");
+    let cached = c.online_cache_audio(910, Some(OnlineQuality::Hires), None).unwrap();
+    assert!(cached.cache_hit);
+    assert_eq!(cached.path, audio.to_string_lossy());
+    assert_eq!(cached.file_type, "flac");
+    let lyrics = c.online_lyrics(910, false).unwrap();
+    assert_eq!(lyrics.track_id, 910);
+    assert_eq!(lyrics.lrc.as_deref(), Some("[00:00.00]hello"));
+    let cover = c.online_cover(910, None, false).unwrap();
+    assert!(cover.cache_hit);
+    assert_eq!(cover.path, covers.join("910.jpg").to_string_lossy());
+    assert_eq!(cover.file_type, "jpg");
+    assert!(cover.size > 0);
+    let status = c.online_status().unwrap();
+    assert!(!status.worker_started);
+    assert_eq!(status.requests_sent, 0);
+    server.stop();
+}
+
+// ---------------------------------------------------------------------------
+// W10 regression tests: H1/H2/H3/M1/M2/M3 (offline fake worker, no network)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn online_quality_runtime_switch_updates_backend_and_preload() {
+    let env = env();
+    let mut config = online_config(&env, false);
+    config.providers.netease.quality = crate::config::NeteaseQuality::Hires;
+    let hires_920 = seed_cached_audio(&env, 920, "hires", "flac");
+    let lossless_920 = seed_cached_audio(&env, 920, "lossless", "flac");
+    let hires_921 = seed_cached_audio(&env, 921, "hires", "flac");
+    let lossless_921 = seed_cached_audio(&env, 921, "lossless", "flac");
+    let mut server = env.start("quality_switch", config);
+    let mut c = ctl(&env, "quality_switch");
+
+    c.online_play(
+        OnlineQueueAction::Replace,
+        vec![online_track(920, "A", 2000)],
+        Some(0),
+        true,
+    )
+    .unwrap();
+    assert!(env.backend.has_command(|cmd| matches!(
+        cmd,
+        BackendCommand::LoadCached { cached_path, .. } if *cached_path == hires_920
+    )));
+
+    // Queue the next track while hires is active: SetNext preloads hires.
+    c.online_play(
+        OnlineQueueAction::Append,
+        vec![online_track(921, "B", 2000)],
+        None,
+        false,
+    )
+    .unwrap();
+    assert!(wait_until(Duration::from_secs(2), || {
+        env.backend.has_command(|cmd| matches!(
+            cmd,
+            BackendCommand::SetNextCached { cached_path, .. } if *cached_path == hires_921
+        ))
+    }));
+
+    // Runtime tier switch synchronizes the backend and re-resolves preload.
+    env.backend.clear_commands();
+    let status = c.online_set_quality(OnlineQuality::Lossless).unwrap();
+    assert_eq!(status.quality, OnlineQuality::Lossless);
+    assert!(env.backend.has_command(|cmd| matches!(
+        cmd,
+        BackendCommand::SetOnlineQuality { quality } if *quality == WorkerQuality::Lossless
+    )));
+    assert!(wait_until(Duration::from_secs(2), || {
+        env.backend.has_command(|cmd| matches!(
+            cmd,
+            BackendCommand::SetNextCached { cached_path, .. } if *cached_path == lossless_921
+        ))
+    }));
+
+    // Playing the remote track again picks the exact new tier (not old hires).
+    env.backend.clear_commands();
+    c.online_play(
+        OnlineQueueAction::Replace,
+        vec![online_track(920, "A", 2000)],
+        Some(0),
+        true,
+    )
+    .unwrap();
+    assert!(env.backend.has_command(|cmd| matches!(
+        cmd,
+        BackendCommand::LoadCached { cached_path, .. } if *cached_path == lossless_920
+    )));
+    assert!(!env.backend.has_command(|cmd| matches!(
+        cmd,
+        BackendCommand::LoadCached { cached_path, .. } if *cached_path == hires_920
+    )));
+    server.stop();
+}
+
+#[test]
+fn online_exact_cache_miss_requests_exact_quality_and_handles_worker_errors() {
+    let env = env();
+    let mut config = online_config(&env, true);
+    config.providers.netease.quality = crate::config::NeteaseQuality::Hires;
+    write_auth_file(&env);
+    let exhigh_950 = seed_cached_audio(&env, 950, "exhigh", "flac");
+    let exhigh_951 = seed_cached_audio(&env, 951, "exhigh", "flac");
+    let exhigh_952 = seed_cached_audio(&env, 952, "exhigh", "flac");
+    let hires_950_path = env.dir.path().join("cache/netease/audio/950/hires.flac");
+    let (factory, control) = FakeOnlineFactory::new();
+    let mut server = env.start_with_fake_online("h3_exact", config, factory);
+    let mut c = ctl(&env, "h3_exact");
+
+    // 1) cached exhigh + requested hires must request exact hires from worker.
+    c.online_play(
+        OnlineQueueAction::Replace,
+        vec![online_track(950, "Exact", 2000)],
+        Some(0),
+        true,
+    )
+    .unwrap();
+    let (req_950, _) = wait_for_worker_command(&control, Duration::from_secs(2), |cmd| {
+        matches!(
+            cmd,
+            WorkerCommand::CacheAudio {
+                track_id: 950,
+                quality: WorkerQuality::Hires,
+                ..
+            }
+        )
+    });
+    assert!(
+        !env.backend.commands().iter().any(|cmd| matches!(
+            cmd,
+            BackendCommand::LoadCached { cached_path, .. } if *cached_path == exhigh_950
+        )),
+        "must not silently play cached exhigh while exact hires is pending"
+    );
+    let status = c.status().unwrap();
+    assert!(status.buffering);
+    assert_eq!(status.state, PlaybackState::Playing);
+    assert!(control.respond(
+        req_950,
+        Ok(WorkerResponse::CachedAudio(CachedAudio {
+            track_id: 950,
+            requested: WorkerQuality::Hires,
+            level: "hires".into(),
+            actual_quality: Some(WorkerQuality::Hires),
+            file_type: "flac".into(),
+            path: hires_950_path.clone(),
+            size: 10,
+            br: 0,
+            cache_hit: false,
+            downgraded: false,
+            trial: false,
+        }))
+    ));
+    assert!(wait_until(Duration::from_secs(2), || {
+        env.backend.has_command(|cmd| matches!(
+            cmd,
+            BackendCommand::LoadCached { track, cached_path, .. }
+                if track.path == Path::new("online://netease/song/950")
+                    && *cached_path == hires_950_path
+        ))
+    }));
+
+    // 2) Offline worker error allows cached-tier fallback with visible notice.
+    c.online_play(
+        OnlineQueueAction::Replace,
+        vec![online_track(951, "Offline fallback", 2000)],
+        Some(0),
+        true,
+    )
+    .unwrap();
+    let (req_951, _) = wait_for_worker_command(&control, Duration::from_secs(2), |cmd| {
+        matches!(
+            cmd,
+            WorkerCommand::CacheAudio {
+                track_id: 951,
+                quality: WorkerQuality::Hires,
+                ..
+            }
+        )
+    });
+    assert!(control.respond(req_951, Err(WorkerError::Offline)));
+    let notice = wait_for_event(&mut c, Duration::from_secs(2), |event| {
+        matches!(
+            &event.kind,
+            SessionEventKind::OnlineNotice(n)
+                if n.code == "quality_fallback" && n.track_id == Some(951)
+        )
+    })
+    .expect("expected quality_fallback notice");
+    let message = match notice.kind {
+        SessionEventKind::OnlineNotice(n) => n.message,
+        _ => unreachable!(),
+    };
+    assert!(
+        message.contains("hires")
+            && message.contains("exhigh")
+            && message.contains("downgraded"),
+        "notice must state requested vs actual downgrade: {message}"
+    );
+    assert!(wait_until(Duration::from_secs(2), || {
+        env.backend.has_command(|cmd| matches!(
+            cmd,
+            BackendCommand::LoadCached { track, cached_path, .. }
+                if track.path == Path::new("online://netease/song/951")
+                    && *cached_path == exhigh_951
+        ))
+    }));
+    // User preference is not rewritten by a fallback.
+    assert_eq!(c.online_status().unwrap().quality, OnlineQuality::Hires);
+
+    // 3) VIP error must NOT fall back: keep queue item, pause, prompt.
+    c.drain_events();
+    env.backend.clear_commands();
+    c.online_play(
+        OnlineQueueAction::Replace,
+        vec![online_track(952, "Vip", 2000)],
+        Some(0),
+        true,
+    )
+    .unwrap();
+    let (req_952, _) = wait_for_worker_command(&control, Duration::from_secs(2), |cmd| {
+        matches!(
+            cmd,
+            WorkerCommand::CacheAudio {
+                track_id: 952,
+                quality: WorkerQuality::Hires,
+                ..
+            }
+        )
+    });
+    assert!(control.respond(req_952, Err(WorkerError::VipRequired)));
+    assert!(wait_for_event(&mut c, Duration::from_secs(2), |event| {
+        matches!(
+            &event.kind,
+            SessionEventKind::OnlineNotice(n)
+                if n.code == "vip_required" && n.track_id == Some(952)
+        )
+    })
+    .is_some());
+    let status = c.status().unwrap();
+    assert_eq!(status.state, PlaybackState::Paused);
+    assert!(!status.buffering);
+    assert_eq!(status.queue_len, 1);
+    assert_eq!(status.queue_pos, Some(0));
+    assert_eq!(
+        status.track.as_ref().unwrap().path,
+        "online://netease/song/952"
+    );
+    assert!(
+        !env.backend
+            .commands()
+            .iter()
+            .any(|cmd| matches!(cmd, BackendCommand::LoadCached { .. })),
+        "VIP error must not silently fall back to cached exhigh"
+    );
+    assert!(!env.backend.has_command(|cmd| matches!(
+        cmd,
+        BackendCommand::LoadCached { cached_path, .. } if *cached_path == exhigh_952
+    )));
+    server.stop();
+}
+
+#[test]
+fn online_disabled_fallback_prefers_basic_tier_and_surfaces_notice() {
+    let env = env();
+    let mut config = online_config(&env, false);
+    config.providers.netease.quality = crate::config::NeteaseQuality::Hires;
+    // A special tier and a basic tier are both cached: basic must win.
+    let dolby = seed_cached_audio(&env, 953, "dolby", "flac");
+    let exhigh = seed_cached_audio(&env, 953, "exhigh", "flac");
+    let mut server = env.start("h3_offline", config);
+    let mut c = ctl(&env, "h3_offline");
+
+    c.online_play(
+        OnlineQueueAction::Replace,
+        vec![online_track(953, "Fallback", 2000)],
+        Some(0),
+        true,
+    )
+    .unwrap();
+    assert!(wait_until(Duration::from_secs(2), || {
+        env.backend.has_command(|cmd| matches!(
+            cmd,
+            BackendCommand::LoadCached { cached_path, .. } if *cached_path == exhigh
+        ))
+    }));
+    assert!(!env.backend.has_command(|cmd| matches!(
+        cmd,
+        BackendCommand::LoadCached { cached_path, .. } if *cached_path == dolby
+    )));
+    let notice = wait_for_event(&mut c, Duration::from_secs(2), |event| {
+        matches!(
+            &event.kind,
+            SessionEventKind::OnlineNotice(n)
+                if n.code == "quality_fallback"
+                    && n.track_id == Some(953)
+                    && n.message.contains("hires")
+                    && n.message.contains("exhigh")
+                    && n.message.contains("downgraded")
+        )
+    });
+    assert!(notice.is_some(), "offline fallback must not be silent");
+    let status = c.online_status().unwrap();
+    assert_eq!(status.quality, OnlineQuality::Hires);
+    assert_eq!(status.requests_sent, 0);
+    assert!(!status.worker_started);
+    server.stop();
+}
+
+#[test]
+fn online_enabled_without_auth_starts_worker_and_disabled_stays_zero() {
+    let env = env();
+    let config = online_config(&env, true);
+    let auth_path = env.paths.config_root().join("providers/netease/auth.json");
+    assert!(!auth_path.exists());
+    let (factory, control) = FakeOnlineFactory::new();
+    let mut server = env.start_with_fake_online("m1_anon", config, factory);
+    let mut c = ctl(&env, "m1_anon");
+    let status = c.online_status().unwrap();
+    assert!(status.enabled);
+    assert!(!status.worker_started);
+    assert_eq!(control.worker_created(), 0);
+
+    let paths = env.paths.clone();
+    let handle = thread::spawn(move || {
+        let mut client = SessionClient::connect_ctl(&paths, "m1_anon").unwrap();
+        client.online_search("jazz", OnlineSearchKind::Song, 10, 0)
+    });
+    let (request_id, _) = wait_for_worker_command(&control, Duration::from_secs(2), |cmd| {
+        matches!(cmd, WorkerCommand::Search { .. })
+    });
+    assert!(control.respond(
+        request_id,
+        Ok(WorkerResponse::Search(worker::SearchOutcome::Songs(
+            worker::Page {
+                items: Vec::new(),
+                total: Some(0),
+                limit: 10,
+                offset: 0,
+                has_more: false,
+            },
+        )))
+    ));
+    let result = handle.join().unwrap().expect("anonymous search result");
+    match result {
+        OnlineSearchResultDto::Songs(page) => assert!(page.items.is_empty()),
+        other => panic!("unexpected search result: {other:?}"),
+    }
+    let status = c.online_status().unwrap();
+    assert!(status.worker_started);
+    assert_eq!(status.requests_sent, 1);
+    assert_eq!(control.worker_created(), 1);
+
+    // Disabled provider still never starts a worker or sends a request.
+    let (factory_off, control_off) = FakeOnlineFactory::new();
+    let mut server_off = env.start_with_fake_online("m1_off", online_config(&env, false), factory_off);
+    let mut c_off = ctl(&env, "m1_off");
+    let err = expect_rpc_err(c_off.request(RpcCommand::OnlineSearch {
+        query: "x".into(),
+        kind: OnlineSearchKind::Song,
+        limit: 10,
+        offset: 0,
+    }));
+    assert_eq!(err.code, ErrorCode::OnlineDisabled);
+    let status = c_off.online_status().unwrap();
+    assert!(!status.worker_started);
+    assert_eq!(status.requests_sent, 0);
+    assert_eq!(control_off.worker_created(), 0);
+    assert!(control_off.commands().is_empty());
+    server.stop();
+    server_off.stop();
+}
+
+#[test]
+fn online_client_timeouts_are_longer_than_default_for_online_rpcs() {
+    let default = request_timeout();
+    assert!(default < super::client::ONLINE_READ_TIMEOUT);
+    assert!(super::client::ONLINE_READ_TIMEOUT < super::client::ONLINE_TRANSFER_TIMEOUT);
+    let search = online_timeout_for(&RpcCommand::OnlineSearch {
+        query: "q".into(),
+        kind: OnlineSearchKind::Song,
+        limit: 10,
+        offset: 0,
+    });
+    assert_eq!(search, super::client::ONLINE_READ_TIMEOUT);
+    assert!(search >= Duration::from_secs(30) && search <= Duration::from_secs(60));
+    let long_commands = [
+        RpcCommand::OnlineCacheAudio {
+            track_id: 1,
+            quality: None,
+            track: None,
+        },
+        RpcCommand::OnlineDownloadAudio {
+            track: online_track(1, "T", 1),
+            quality: None,
+            include_cover: false,
+            include_lyrics: false,
+        },
+        RpcCommand::OnlineCleanupCache,
+        RpcCommand::OnlineClearCache,
+        RpcCommand::OnlineClearDownloads { confirm: true },
+    ];
+    for command in long_commands {
+        assert_eq!(
+            online_timeout_for(&command),
+            super::client::ONLINE_TRANSFER_TIMEOUT
+        );
+        assert_eq!(super::client::ONLINE_TRANSFER_TIMEOUT, Duration::from_secs(300));
+    }
+    // Non-online commands keep the default 10 s timeout.
+    assert_eq!(online_timeout_for(&RpcCommand::Status { json: false }), default);
+}
+
+#[test]
+fn online_pending_rpc_times_out_cleans_up_and_cancels() {
+    let env = env();
+    let config = online_config(&env, true);
+    let (factory, control) = FakeOnlineFactory::new();
+    let mut server = env.start_with_fake_online("m2_timeout", config, factory);
+    let mut c = ctl(&env, "m2_timeout");
+    let paths = env.paths.clone();
+    let handle = thread::spawn(move || {
+        let mut client = SessionClient::connect_ctl(&paths, "m2_timeout").unwrap();
+        client.online_search("slow", OnlineSearchKind::Song, 10, 0)
+    });
+    let (request_id, _) = wait_for_worker_command(&control, Duration::from_secs(2), |cmd| {
+        matches!(cmd, WorkerCommand::Search { .. })
+    });
+    let error = expect_worker_rpc_err(handle.join().unwrap());
+    assert_eq!(error.code, ErrorCode::OnlineOffline);
+    assert!(
+        error.message.contains("timed out") || error.message.contains("timeout"),
+        "{}",
+        error.message
+    );
+    // Actor asked the worker to cancel the timed-out request.
+    assert!(wait_until(Duration::from_secs(1), || {
+        control.commands().iter().any(|(_, cmd)| matches!(
+            cmd,
+            WorkerCommand::Cancel { target_request_id } if *target_request_id == request_id
+        ))
+    }));
+    // Late worker response for the expired request is ignored.
+    assert!(control.respond(
+        request_id,
+        Ok(WorkerResponse::Auth(AuthSnapshot::logged_out(true)))
+    ));
+    thread::sleep(Duration::from_millis(80));
+    let status = c.online_status().unwrap();
+    assert!(status.worker_started);
+    // Server remains responsive and pending bookkeeping was cleared.
+    let auth = c.online_auth_state().unwrap();
+    assert_eq!(auth.state, OnlineAuthState::LoggedOut);
+    server.stop();
+}
+
+#[test]
+fn online_worker_closed_and_silent_death_fail_pending_rpcs() {
+    let env = env();
+    let config = online_config(&env, true);
+    let (factory, control) = FakeOnlineFactory::new();
+    let mut server = env.start_with_fake_online("m2_closed", config, factory);
+    let mut c = ctl(&env, "m2_closed");
+    let paths = env.paths.clone();
+    let handle = thread::spawn(move || {
+        let mut client = SessionClient::connect_ctl(&paths, "m2_closed").unwrap();
+        client.online_search("closing", OnlineSearchKind::Song, 10, 0)
+    });
+    let (_request_id, _) = wait_for_worker_command(&control, Duration::from_secs(2), |cmd| {
+        matches!(cmd, WorkerCommand::Search { .. })
+    });
+    assert!(control.close());
+    let error = expect_worker_rpc_err(handle.join().unwrap());
+    assert_eq!(error.code, ErrorCode::OnlineInternal);
+    assert!(error.message.contains("online worker stopped"), "{}", error.message);
+    let status = c.online_status().unwrap();
+    assert!(!status.worker_started);
+
+    // Silent worker death (no Closed event): actor detects !is_running,
+    // cleans pending work and stops polling; next request starts a fresh worker.
+    let paths = env.paths.clone();
+    let handle = thread::spawn(move || {
+        let mut client = SessionClient::connect_ctl(&paths, "m2_closed").unwrap();
+        client.online_refresh_account()
+    });
+    let (refresh_id, _) = wait_for_worker_command(&control, Duration::from_secs(2), |cmd| {
+        matches!(cmd, WorkerCommand::RefreshAccount)
+    });
+    assert_eq!(control.worker_created(), 2);
+    control.crash();
+    let error = expect_worker_rpc_err(handle.join().unwrap());
+    assert_eq!(error.code, ErrorCode::OnlineInternal);
+    assert!(error.message.contains("online worker stopped"), "{}", error.message);
+    assert!(!control.is_running());
+    let status = c.online_status().unwrap();
+    assert!(!status.worker_started);
+    assert_eq!(control.worker_created(), 2);
+    let _ = refresh_id;
+    server.stop();
+}
+
+#[test]
+fn online_progress_event_carries_rpc_id() {
+    let env = env();
+    let config = online_config(&env, true);
+    let (factory, control) = FakeOnlineFactory::new();
+    let mut server = env.start_with_fake_online("m2_progress", config, factory);
+    let mut observer = ctl(&env, "m2_progress");
+    let paths = env.paths.clone();
+    let handle = thread::spawn(move || {
+        let mut client = SessionClient::connect_ctl(&paths, "m2_progress").unwrap();
+        client.online_cache_audio(42, Some(OnlineQuality::Hires), None)
+    });
+    let (request_id, _) = wait_for_worker_command(&control, Duration::from_secs(2), |cmd| {
+        matches!(
+            cmd,
+            WorkerCommand::CacheAudio {
+                track_id: 42,
+                quality: WorkerQuality::Hires,
+                ..
+            }
+        )
+    });
+    assert!(control.progress(
+        request_id,
+        Progress {
+            track_id: 42,
+            kind: TransferKind::CacheAudio,
+            stage: TransferStage::Downloading,
+            bytes_done: 1024,
+            bytes_total: Some(4096),
+        }
+    ));
+    let event = wait_for_event(&mut observer, Duration::from_secs(2), |event| {
+        matches!(
+            &event.kind,
+            SessionEventKind::OnlineProgress(progress) if progress.request_id == request_id
+        )
+    })
+    .expect("expected online_progress event");
+    match event.kind {
+        SessionEventKind::OnlineProgress(progress) => {
+            assert_eq!(progress.request_id, request_id);
+            assert_eq!(progress.rpc_id, Some(1));
+            assert_eq!(progress.track_id, 42);
+            assert_eq!(progress.kind, OnlineTransferKind::CacheAudio);
+            assert_eq!(progress.stage, OnlineTransferStage::Downloading);
+            assert_eq!(progress.bytes_done, 1024);
+            assert_eq!(progress.bytes_total, Some(4096));
+            assert!(progress.cancellable);
+        }
+        _ => unreachable!(),
+    }
+    let cached_path = env.dir.path().join("cache/netease/audio/42/hires.flac");
+    assert!(control.respond(
+        request_id,
+        Ok(WorkerResponse::CachedAudio(CachedAudio {
+            track_id: 42,
+            requested: WorkerQuality::Hires,
+            level: "hires".into(),
+            actual_quality: Some(WorkerQuality::Hires),
+            file_type: "flac".into(),
+            path: cached_path,
+            size: 4096,
+            br: 0,
+            cache_hit: false,
+            downgraded: false,
+            trial: false,
+        }))
+    ));
+    let result = handle.join().unwrap().expect("cache audio result");
+    assert_eq!(result.track_id, 42);
+    server.stop();
+}
+
+#[test]
+fn online_play_triggers_cache_audio_and_cancel_drops_late_prefetch_response() {
+    let env = env();
+    let mut config = online_config(&env, true);
+    config.providers.netease.quality = crate::config::NeteaseQuality::Hires;
+    write_auth_file(&env);
+    let (factory, control) = FakeOnlineFactory::new();
+    let mut server = env.start_with_fake_online("m3_prefetch", config, factory);
+    let mut c = ctl(&env, "m3_prefetch");
+
+    c.online_play(
+        OnlineQueueAction::Replace,
+        vec![
+            online_track(960, "Current", 2000),
+            online_track(961, "Next", 2000),
+        ],
+        Some(0),
+        true,
+    )
+    .unwrap();
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            let commands = control.commands();
+            let current = commands.iter().any(|(_, cmd)| {
+                matches!(
+                    cmd,
+                    WorkerCommand::CacheAudio {
+                        track_id: 960,
+                        quality: WorkerQuality::Hires,
+                        ..
+                    }
+                )
+            });
+            let next = commands.iter().any(|(_, cmd)| {
+                matches!(
+                    cmd,
+                    WorkerCommand::CacheAudio {
+                        track_id: 961,
+                        quality: WorkerQuality::Hires,
+                        ..
+                    }
+                )
+            });
+            current && next
+        }),
+        "expected current + prefetch CacheAudio commands: {:?}",
+        control.commands()
+    );
+    let requests: HashMap<i64, u64> = control
+        .commands()
+        .into_iter()
+        .filter_map(|(request_id, command)| match command {
+            WorkerCommand::CacheAudio { track_id, .. } => Some((track_id, request_id)),
+            _ => None,
+        })
+        .collect();
+    let current_request = requests[&960];
+    let next_request = requests[&961];
+    assert!(c.status().unwrap().buffering);
+
+    let current_path = env.dir.path().join("cache/netease/audio/960/hires.flac");
+    assert!(control.respond(
+        current_request,
+        Ok(WorkerResponse::CachedAudio(CachedAudio {
+            track_id: 960,
+            requested: WorkerQuality::Hires,
+            level: "hires".into(),
+            actual_quality: Some(WorkerQuality::Hires),
+            file_type: "flac".into(),
+            path: current_path.clone(),
+            size: 10,
+            br: 0,
+            cache_hit: false,
+            downgraded: false,
+            trial: false,
+        }))
+    ));
+    assert!(wait_until(Duration::from_secs(2), || {
+        env.backend.has_command(|cmd| matches!(
+            cmd,
+            BackendCommand::LoadCached { track, cached_path, .. }
+                if track.path == Path::new("online://netease/song/960")
+                    && *cached_path == current_path
+        ))
+    }));
+    let status = c.status().unwrap();
+    assert_eq!(status.state, PlaybackState::Playing);
+    assert!(!status.buffering);
+
+    // Stop cancels the pending prefetch; a late response for the cancelled
+    // prefetch request is dropped (generation/request bookkeeping wins).
+    c.request_ack(RpcCommand::Stop).unwrap();
+    assert!(wait_until(Duration::from_secs(1), || {
+        control.commands().iter().any(|(_, cmd)| matches!(
+            cmd,
+            WorkerCommand::Cancel { target_request_id } if *target_request_id == next_request
+        ))
+    }));
+    env.backend.clear_commands();
+    c.drain_events();
+    let late_next_path = env.dir.path().join("cache/netease/audio/961/hires.flac");
+    assert!(control.respond(
+        next_request,
+        Ok(WorkerResponse::CachedAudio(CachedAudio {
+            track_id: 961,
+            requested: WorkerQuality::Hires,
+            level: "hires".into(),
+            actual_quality: Some(WorkerQuality::Hires),
+            file_type: "flac".into(),
+            path: late_next_path,
+            size: 10,
+            br: 0,
+            cache_hit: false,
+            downgraded: false,
+            trial: false,
+        }))
+    ));
+    thread::sleep(Duration::from_millis(120));
+    assert!(
+        !env.backend.commands().iter().any(|cmd| matches!(
+            cmd,
+            BackendCommand::LoadCached { .. } | BackendCommand::SetNextCached { .. }
+        )),
+        "late cancelled prefetch response must be ignored"
+    );
+    assert_eq!(c.status().unwrap().state, PlaybackState::Stopped);
+    assert!(c
+        .drain_events()
+        .iter()
+        .all(|event| !matches!(event.kind, SessionEventKind::OnlineNotice(_))));
+    server.stop();
+}
+
+#[test]
+fn online_login_and_logout_emit_auth_changed_and_stop_worker() {
+    let env = env();
+    // Start disabled: explicit login must still force-start the worker.
+    let config = online_config(&env, false);
+    let (factory, control) = FakeOnlineFactory::new();
+    let mut server = env.start_with_fake_online("m3_login", config, factory);
+    let mut observer = ctl(&env, "m3_login");
+    let paths = env.paths.clone();
+    let handle = thread::spawn(move || {
+        let mut client = SessionClient::connect_ctl(&paths, "m3_login").unwrap();
+        client.online_login_cookie("MUSIC_U=abc; __csrf=def")
+    });
+    let (request_id, _) = wait_for_worker_command(&control, Duration::from_secs(2), |cmd| {
+        matches!(cmd, WorkerCommand::LoginCookie { .. })
+    });
+    assert!(control.respond(
+        request_id,
+        Ok(WorkerResponse::Auth(logged_in_snapshot()))
+    ));
+    let auth = handle.join().unwrap().expect("login result");
+    assert!(auth.enabled);
+    assert!(matches!(auth.state, OnlineAuthState::LoggedIn { .. }));
+    assert!(wait_for_event(&mut observer, Duration::from_secs(2), |event| {
+        matches!(
+            &event.kind,
+            SessionEventKind::OnlineAuthChanged(a)
+                if a.enabled && matches!(a.state, OnlineAuthState::LoggedIn { .. })
+        )
+    })
+    .is_some());
+    assert!(control.is_running());
+    let status = observer.online_status().unwrap();
+    assert!(status.worker_started);
+    assert!(status.enabled);
+    let text = fs::read_to_string(env.paths.config_file()).unwrap();
+    assert!(text.contains("enabled = true"), "{text}");
+
+    // Logout while the worker runs: async response → auth_changed, worker stop.
+    let paths = env.paths.clone();
+    let handle = thread::spawn(move || {
+        let mut client = SessionClient::connect_ctl(&paths, "m3_login").unwrap();
+        client.online_logout()
+    });
+    let (request_id, _) = wait_for_worker_command(&control, Duration::from_secs(2), |cmd| {
+        matches!(cmd, WorkerCommand::Logout)
+    });
+    assert!(control.respond(
+        request_id,
+        Ok(WorkerResponse::Auth(AuthSnapshot::logged_out(false)))
+    ));
+    let auth = handle.join().unwrap().expect("logout result");
+    assert!(!auth.enabled);
+    assert_eq!(auth.state, OnlineAuthState::LoggedOut);
+    assert!(wait_for_event(&mut observer, Duration::from_secs(2), |event| {
+        matches!(
+            &event.kind,
+            SessionEventKind::OnlineAuthChanged(a)
+                if !a.enabled && matches!(a.state, OnlineAuthState::LoggedOut)
+        )
+    })
+    .is_some());
+    assert!(wait_until(Duration::from_secs(2), || !control.is_running()));
+    assert_eq!(control.shutdowns(), 1);
+    let status = observer.online_status().unwrap();
+    assert!(!status.worker_started);
+    assert!(!status.enabled);
+    let text = fs::read_to_string(env.paths.config_file()).unwrap();
+    assert!(text.contains("enabled = false"), "{text}");
+    server.stop();
+}
+
+#[test]
+fn online_worker_sweeps_protect_playing_next_and_pending_tracks() {
+    let env = env();
+    let mut config = online_config(&env, true);
+    config.providers.netease.quality = crate::config::NeteaseQuality::Hires;
+    config.providers.netease.cache.max_size_mb = 1;
+    write_auth_file(&env);
+    let (factory, control) = FakeOnlineFactory::new();
+    control.enable_local_sweeps();
+    let mut server = env.start_with_fake_online("h2_sweeps", config, factory);
+    let mut c = ctl(&env, "h2_sweeps");
+    start_fake_worker(&env, "h2_sweeps", &control);
+    assert!(control.is_running());
+
+    // --- Clear cache with worker running: current + next (+ meta) survive ---
+    let (cur_audio, cur_meta) = seed_cached_audio_with_meta(&env, 900, "hires", "flac", b"current");
+    let (next_audio, next_meta) = seed_cached_audio_with_meta(&env, 901, "hires", "flac", b"next");
+    let (other_audio, other_meta) = seed_cached_audio_with_meta(&env, 903, "hires", "flac", b"other");
+    c.online_play(
+        OnlineQueueAction::Replace,
+        vec![
+            online_track(900, "Current", 2000),
+            online_track(901, "Next", 2000),
+        ],
+        Some(0),
+        true,
+    )
+    .unwrap();
+    assert!(env.backend.has_command(|cmd| matches!(
+        cmd,
+        BackendCommand::LoadCached { cached_path, .. } if *cached_path == cur_audio
+    )));
+    assert!(wait_until(Duration::from_secs(2), || {
+        env.backend.has_command(|cmd| matches!(
+            cmd,
+            BackendCommand::SetNextCached { cached_path, .. } if *cached_path == next_audio
+        ))
+    }));
+    let report = c.online_clear_cache().unwrap();
+    assert_eq!(report.removed_files, 2, "unrelated audio + meta removed: {report:?}");
+    assert!(report.skipped_active_files >= 4, "current+next audio+meta protected: {report:?}");
+    assert!(cur_audio.exists() && cur_meta.exists());
+    assert!(next_audio.exists() && next_meta.exists());
+    assert!(!other_audio.exists() && !other_meta.exists());
+    assert!(control.commands().iter().any(|(_, cmd)| matches!(
+        cmd,
+        WorkerCommand::ClearCache { protected_tracks }
+            if protected_tracks.contains(&900) && protected_tracks.contains(&901)
+    )));
+
+    // --- Capacity cleanup + pending prefetch protection --------------------
+    // Remove the previous queue's cache so only 910/911/912 remain.
+    fs::remove_dir_all(env.dir.path().join("cache/netease/audio/900")).unwrap();
+    fs::remove_dir_all(env.dir.path().join("cache/netease/audio/901")).unwrap();
+    let (cur_910, meta_910) =
+        seed_cached_audio_with_meta(&env, 910, "hires", "flac", &vec![0u8; 600 * 1024]);
+    let (fallback_911, meta_911) =
+        seed_cached_audio_with_meta(&env, 911, "dolby", "flac", &vec![0u8; 600 * 1024]);
+    let (other_912, meta_912) =
+        seed_cached_audio_with_meta(&env, 912, "hires", "flac", &vec![0u8; 600 * 1024]);
+    c.online_play(
+        OnlineQueueAction::Replace,
+        vec![
+            online_track(910, "Current 910", 2000),
+            online_track(911, "Prefetch 911", 2000),
+        ],
+        Some(0),
+        true,
+    )
+    .unwrap();
+    assert!(wait_until(Duration::from_secs(2), || {
+        control.commands().iter().any(|(_, cmd)| matches!(
+            cmd,
+            WorkerCommand::CacheAudio {
+                track_id: 911,
+                quality: WorkerQuality::Hires,
+                ..
+            }
+        ))
+    }));
+    let report = c.online_cleanup_cache().unwrap();
+    assert_eq!(report.removed_files, 2, "unprotected 912 audio+meta evicted: {report:?}");
+    assert!(report.skipped_active_files >= 2, "{report:?}");
+    assert!(cur_910.exists() && meta_910.exists());
+    assert!(fallback_911.exists() && meta_911.exists());
+    assert!(!other_912.exists() && !meta_912.exists());
+    let report = c.online_clear_cache().unwrap();
+    assert_eq!(report.removed_files, 0);
+    assert!(report.skipped_active_files >= 4, "{report:?}");
+    assert!(cur_910.exists() && meta_910.exists());
+    assert!(fallback_911.exists() && meta_911.exists());
+    assert_eq!(c.online_status().unwrap().quality, OnlineQuality::Hires);
+    server.stop();
+}
+
+#[test]
+fn online_worker_clear_downloads_protects_pending_album_and_requires_confirm() {
+    let env = env();
+    let config = online_config(&env, true);
+    write_auth_file(&env);
+    let (factory, control) = FakeOnlineFactory::new();
+    control.enable_local_sweeps();
+    let mut server = env.start_with_fake_online("h2_downloads", config, factory);
+    let mut c = ctl(&env, "h2_downloads");
+    start_fake_worker(&env, "h2_downloads", &control);
+
+    let keep_dir = env
+        .dir
+        .path()
+        .join("downloads/netease/Remote Artist/Remote Album");
+    let drop_dir = env.dir.path().join("downloads/netease/Other/Album");
+    fs::create_dir_all(&keep_dir).unwrap();
+    fs::create_dir_all(&drop_dir).unwrap();
+    fs::write(keep_dir.join("keep.flac"), b"keep").unwrap();
+    fs::write(drop_dir.join("drop.flac"), b"drop").unwrap();
+
+    // A pending download RPC protects its album directory.
+    let paths = env.paths.clone();
+    let handle = thread::spawn(move || {
+        let mut client = SessionClient::connect_ctl(&paths, "h2_downloads").unwrap();
+        client.online_download_audio(online_track(970, "Song", 2000), None, false, false)
+    });
+    let (download_request, _) = wait_for_worker_command(&control, Duration::from_secs(2), |cmd| {
+        matches!(cmd, WorkerCommand::DownloadAudio { track, .. } if track.id == 970)
+    });
+    // confirm = false is still rejected while the worker runs.
+    let err = expect_rpc_err(c.request(RpcCommand::OnlineClearDownloads { confirm: false }));
+    assert_eq!(err.code, ErrorCode::InvalidArgument);
+    assert!(keep_dir.join("keep.flac").exists());
+
+    let report = c.online_clear_downloads(true).unwrap();
+    assert_eq!(report.removed_files, 1, "{report:?}");
+    assert!(report.skipped_active_files >= 1, "{report:?}");
+    assert!(keep_dir.join("keep.flac").exists());
+    assert!(!drop_dir.join("drop.flac").exists());
+    assert!(control.commands().iter().any(|(_, cmd)| matches!(
+        cmd,
+        WorkerCommand::ClearDownloads { protected_dirs }
+            if protected_dirs.iter().any(|dir| *dir == keep_dir)
+    )));
+
+    assert!(control.respond(download_request, Err(WorkerError::Cancelled)));
+    let _ = handle.join().unwrap();
+    server.stop();
+}
+
+#[test]
+fn online_set_quality_restarts_pending_resolution_with_new_tier() {
+    let env = env();
+    let mut config = online_config(&env, true);
+    config.providers.netease.quality = crate::config::NeteaseQuality::Hires;
+    write_auth_file(&env);
+    let (factory, control) = FakeOnlineFactory::new();
+    let mut server = env.start_with_fake_online("l6_quality", config, factory);
+    let mut c = ctl(&env, "l6_quality");
+    c.online_play(
+        OnlineQueueAction::Replace,
+        vec![online_track(980, "Pending", 2000)],
+        Some(0),
+        true,
+    )
+    .unwrap();
+    let (req_hires, _) = wait_for_worker_command(&control, Duration::from_secs(2), |cmd| {
+        matches!(
+            cmd,
+            WorkerCommand::CacheAudio {
+                track_id: 980,
+                quality: WorkerQuality::Hires,
+                ..
+            }
+        )
+    });
+    assert!(c.status().unwrap().buffering);
+
+    env.backend.clear_commands();
+    let status = c.online_set_quality(OnlineQuality::Lossless).unwrap();
+    assert_eq!(status.quality, OnlineQuality::Lossless);
+    assert!(status.worker_started);
+    assert!(env.backend.has_command(|cmd| matches!(
+        cmd,
+        BackendCommand::SetOnlineQuality { quality } if *quality == WorkerQuality::Lossless
+    )));
+    let (req_lossless, _) = wait_for_worker_command(&control, Duration::from_secs(2), |cmd| {
+        matches!(
+            cmd,
+            WorkerCommand::CacheAudio {
+                track_id: 980,
+                quality: WorkerQuality::Lossless,
+                ..
+            }
+        )
+    });
+    assert_ne!(req_hires, req_lossless);
+    assert!(wait_until(Duration::from_secs(2), || {
+        control.commands().iter().any(|(_, cmd)| matches!(
+            cmd,
+            WorkerCommand::Cancel { target_request_id } if *target_request_id == req_hires
+        ))
+    }));
+
+    // Late response for the old tier is ignored; the new tier plays.
+    let hires_path = env.dir.path().join("cache/netease/audio/980/hires.flac");
+    let lossless_path = env
+        .dir
+        .path()
+        .join("cache/netease/audio/980/lossless.flac");
+    assert!(control.respond(
+        req_hires,
+        Ok(WorkerResponse::CachedAudio(CachedAudio {
+            track_id: 980,
+            requested: WorkerQuality::Hires,
+            level: "hires".into(),
+            actual_quality: Some(WorkerQuality::Hires),
+            file_type: "flac".into(),
+            path: hires_path.clone(),
+            size: 10,
+            br: 0,
+            cache_hit: false,
+            downgraded: false,
+            trial: false,
+        }))
+    ));
+    thread::sleep(Duration::from_millis(80));
+    assert!(
+        !env.backend.commands().iter().any(|cmd| matches!(
+            cmd,
+            BackendCommand::LoadCached { cached_path, .. } if *cached_path == hires_path
+        )),
+        "late old-quality response must be dropped"
+    );
+    assert!(control.respond(
+        req_lossless,
+        Ok(WorkerResponse::CachedAudio(CachedAudio {
+            track_id: 980,
+            requested: WorkerQuality::Lossless,
+            level: "lossless".into(),
+            actual_quality: Some(WorkerQuality::Lossless),
+            file_type: "flac".into(),
+            path: lossless_path.clone(),
+            size: 10,
+            br: 0,
+            cache_hit: false,
+            downgraded: false,
+            trial: false,
+        }))
+    ));
+    assert!(wait_until(Duration::from_secs(2), || {
+        env.backend.has_command(|cmd| matches!(
+            cmd,
+            BackendCommand::LoadCached { cached_path, .. } if *cached_path == lossless_path
+        ))
+    }));
+    let status = c.status().unwrap();
+    assert!(!status.buffering);
+    assert_eq!(status.state, PlaybackState::Playing);
+    assert_eq!(c.online_status().unwrap().quality, OnlineQuality::Lossless);
+    server.stop();
+}
+
+#[test]
+fn playlist_round_trips_remote_uri_without_corrupting_path() {
+    let env = env();
+    let config = online_config(&env, false);
+    let mut server = env.start("l1_playlist", config);
+    let mut c = ctl(&env, "l1_playlist");
+    c.online_play(
+        OnlineQueueAction::Replace,
+        vec![online_track(990, "Remote Song", 2000)],
+        Some(0),
+        true,
+    )
+    .unwrap();
+    ack(
+        &mut c,
+        RpcCommand::Playlist {
+            action: PlaylistAction::Save {
+                name: "remote-mix".into(),
+                force: false,
+                from_library: false,
+            },
+        },
+    );
+    let show = match c
+        .request(RpcCommand::Playlist {
+            action: PlaylistAction::Show {
+                name: "remote-mix".into(),
+            },
+        })
+        .unwrap()
+    {
+        RpcResult::PlaylistShow(detail) => detail,
+        other => panic!("unexpected playlist result: {other:?}"),
+    };
+    assert_eq!(show.entries.len(), 1);
+    assert_eq!(show.entries[0].path, "online://netease/song/990");
+    assert!(show.entries[0].exists);
+    assert_eq!(show.missing, 0);
+    let text = fs::read_to_string(env.paths.playlists_dir().join("remote-mix.m3u8")).unwrap();
+    assert!(text.contains("online://netease/song/990"), "{text}");
+    assert!(!text.contains("playlists/online:/"), "{text}");
+    ack(
+        &mut c,
+        RpcCommand::Playlist {
+            action: PlaylistAction::Play {
+                name: "remote-mix".into(),
+            },
+        },
+    );
+    let status = c.status().unwrap();
+    assert_eq!(
+        status.track.as_ref().unwrap().path,
+        "online://netease/song/990"
+    );
+    server.stop();
+}
+// ---------------------------------------------------------------------------
+// W11B: runtime online prefs (M-3), download -> library (M-4)
+// ---------------------------------------------------------------------------
+
+fn run_fake_download(
+    env: &Env,
+    session: &str,
+    control: &FakeOnlineControl,
+    track_id: i64,
+) -> OnlineDownloadDto {
+    let paths = env.paths.clone();
+    let name = session.to_string();
+    let handle = thread::spawn(move || {
+        let mut client = SessionClient::connect_ctl(&paths, &name).unwrap();
+        client.online_download_audio(online_track(track_id, "Song", 2000), None, false, false)
+    });
+    let (request_id, _) = wait_for_worker_command(control, Duration::from_secs(2), |cmd| {
+        matches!(cmd, WorkerCommand::DownloadAudio { track, .. } if track.id == track_id)
+    });
+    let result = DownloadResult {
+        track_id,
+        path: PathBuf::from(format!("/downloads/netease/Artist/Album/{track_id}.flac")),
+        file_type: "flac".into(),
+        requested: WorkerQuality::Hires,
+        level: "hires".into(),
+        actual_quality: Some(WorkerQuality::Hires),
+        br: 0,
+        size: 4,
+        downgraded: false,
+        cover_path: None,
+        lyric_path: None,
+    };
+    assert!(control.respond(request_id, Ok(WorkerResponse::Download(result))));
+    handle.join().unwrap().expect("download result")
+}
+
+#[test]
+fn online_set_prefs_updates_status_without_starting_worker_then_syncs_running_worker() {
+    let env = env();
+    let config = online_config(&env, true);
+    write_auth_file(&env);
+    let (factory, control) = FakeOnlineFactory::new();
+    let mut server = env.start_with_fake_online("prefs", config, factory);
+    let mut c = ctl(&env, "prefs");
+
+    // Worker not started: prefs update the returned status, the host's saved
+    // settings and the in-memory config; nothing starts a worker or writes
+    // config.toml.
+    let status = c
+        .online_set_prefs(Some(false), Some(4096), Some(90), Some(false), Some(true))
+        .unwrap();
+    assert!(!status.prefetch_next);
+    assert_eq!(status.cache_max_mb, 4096);
+    assert_eq!(status.cache_max_age_days, 90);
+    assert!(!status.clean_on_startup);
+    assert!(status.add_to_library);
+    assert!(!status.worker_started);
+    assert_eq!(status.requests_sent, 0);
+    assert_eq!(control.worker_created(), 0);
+    assert!(control.commands().is_empty());
+    assert!(
+        !env.paths.config_file().exists(),
+        "online_set_prefs must not write config.toml"
+    );
+    // online_status reflects the same new values (host synced).
+    let again = c.online_status().unwrap();
+    assert_eq!(again, status);
+
+    // Range validation matches the config.toml bounds; invalid values are
+    // rejected without changing anything.
+    let err = expect_rpc_err(c.request(RpcCommand::OnlineSetPrefs {
+        prefetch_next: None,
+        cache_max_mb: Some(63),
+        cache_max_age_days: None,
+        clean_on_startup: None,
+        add_to_library: None,
+    }));
+    assert_eq!(err.code, ErrorCode::InvalidArgument);
+    let err = expect_rpc_err(c.request(RpcCommand::OnlineSetPrefs {
+        prefetch_next: None,
+        cache_max_mb: None,
+        cache_max_age_days: Some(0),
+        clean_on_startup: None,
+        add_to_library: None,
+    }));
+    assert_eq!(err.code, ErrorCode::InvalidArgument);
+    assert_eq!(c.online_status().unwrap(), status);
+
+    // Worker running: cache prefs are forwarded through SetSettings and the
+    // worker's enablement is preserved (enabled stays true).
+    start_fake_worker(&env, "prefs", &control);
+    assert!(control.is_running());
+    let status = c
+        .online_set_prefs(Some(true), Some(512), Some(7), Some(true), Some(false))
+        .unwrap();
+    assert!(status.prefetch_next);
+    assert_eq!(status.cache_max_mb, 512);
+    assert_eq!(status.cache_max_age_days, 7);
+    assert!(status.clean_on_startup);
+    assert!(!status.add_to_library);
+    assert!(status.worker_started);
+    let (_, cmd) = wait_for_worker_command(&control, Duration::from_secs(2), |cmd| {
+        matches!(
+            cmd,
+            WorkerCommand::SetSettings { settings }
+                if settings.cache_max_mb == 512
+                    && settings.cache_max_age_days == 7
+                    && settings.clean_on_startup
+        )
+    });
+    match cmd {
+        WorkerCommand::SetSettings { settings } => {
+            assert!(settings.enabled, "SetSettings must preserve enabled=true");
+        }
+        other => panic!("unexpected worker command {other:?}"),
+    }
+    // A partial update with no Some fields changes nothing and sends no new
+    // SetSettings.
+    let before = control.commands().len();
+    let same = c.online_set_prefs(None, None, None, None, None).unwrap();
+    assert_eq!(same, status);
+    thread::sleep(Duration::from_millis(60));
+    assert_eq!(control.commands().len(), before);
+    server.stop();
+}
+
+#[test]
+fn online_set_prefs_toggles_next_prefetch_immediately() {
+    let env = env();
+    let mut config = online_config(&env, true);
+    config.providers.netease.quality = crate::config::NeteaseQuality::Hires;
+    write_auth_file(&env);
+    let (factory, control) = FakeOnlineFactory::new();
+    let mut server = env.start_with_fake_online("prefs_prefetch", config, factory);
+    let mut c = ctl(&env, "prefs_prefetch");
+
+    c.online_play(
+        OnlineQueueAction::Replace,
+        vec![
+            online_track(960, "Current", 2000),
+            online_track(961, "Next", 2000),
+        ],
+        Some(0),
+        true,
+    )
+    .unwrap();
+    let prefetch_requests = |control: &FakeOnlineControl| -> Vec<u64> {
+        control
+            .commands()
+            .into_iter()
+            .filter_map(|(id, cmd)| match cmd {
+                WorkerCommand::CacheAudio { track_id: 961, .. } => Some(id),
+                _ => None,
+            })
+            .collect()
+    };
+    assert!(wait_until(Duration::from_secs(2), || {
+        !prefetch_requests(&control).is_empty()
+    }));
+    let first = prefetch_requests(&control);
+    assert_eq!(first.len(), 1, "expected one prefetch request: {first:?}");
+
+    // Turning prefetch off cancels the pending prefetch immediately.
+    let status = c
+        .online_set_prefs(Some(false), None, None, None, None)
+        .unwrap();
+    assert!(!status.prefetch_next);
+    assert!(wait_until(Duration::from_secs(2), || {
+        control.commands().iter().any(|(_, cmd)| matches!(
+            cmd,
+            WorkerCommand::Cancel { target_request_id } if *target_request_id == first[0]
+        ))
+    }));
+
+    // Turning it back on issues a fresh prefetch right away.
+    let status = c
+        .online_set_prefs(Some(true), None, None, None, None)
+        .unwrap();
+    assert!(status.prefetch_next);
+    assert!(wait_until(Duration::from_secs(2), || {
+        prefetch_requests(&control).len() >= 2
+    }));
+    let second = prefetch_requests(&control);
+    assert_ne!(
+        second[0], second[1],
+        "re-enabled prefetch must be a new request"
+    );
+    server.stop();
+}
+
+#[test]
+fn online_download_add_to_library_pref_adds_downloads_root_once() {
+    let env = env();
+    let a = env.track("a.flac", "A", 10_000);
+    let mut config = online_config(&env, true);
+    config.providers.netease.quality = crate::config::NeteaseQuality::Hires;
+    assert!(!config.providers.netease.download.add_to_library);
+    write_auth_file(&env);
+    let downloads_root = PathBuf::from(&config.providers.netease.download.directory);
+    let existing_root = env.dir.path().join("music");
+    let existing_string = existing_root.to_string_lossy().into_owned();
+    let (factory, control) = FakeOnlineFactory::new();
+    let mut server = env.start_with_fake_online("m4_download", config, factory);
+    let mut c = ctl(&env, "m4_download");
+    start_fake_worker(&env, "m4_download", &control);
+
+    ack(
+        &mut c,
+        RpcCommand::SetLibraryRoots {
+            paths: vec![existing_string.clone()],
+        },
+    );
+    play_paths(&mut c, &[a.clone()]);
+    assert_eq!(c.status().unwrap().state, PlaybackState::Playing);
+    env.backend.clear_commands();
+
+    // add_to_library=false (default): successful download leaves roots alone
+    // and never interrupts playback.
+    let dto = run_fake_download(&env, "m4_download", &control, 970);
+    assert_eq!(dto.track_id, 970);
+    thread::sleep(Duration::from_millis(60));
+    assert!(
+        !env.backend
+            .commands()
+            .iter()
+            .any(|cmd| matches!(cmd, BackendCommand::SetLibraryRoots { .. })),
+        "add_to_library=false must not change library roots"
+    );
+    assert_eq!(
+        c.status().unwrap().state,
+        PlaybackState::Playing,
+        "download must not interrupt playback"
+    );
+
+    // Turn the pref on at runtime; the next success adds downloads to the
+    // existing roots (preserved, deduplicated) and triggers a rescan.
+    let status = c
+        .online_set_prefs(None, None, None, None, Some(true))
+        .unwrap();
+    assert!(status.add_to_library);
+    env.backend.clear_commands();
+    let dto = run_fake_download(&env, "m4_download", &control, 971);
+    assert_eq!(dto.track_id, 971);
+    assert!(wait_until(Duration::from_secs(2), || {
+        env.backend.has_command(|cmd| matches!(
+            cmd,
+            BackendCommand::SetLibraryRoots { roots }
+                if roots.contains(&existing_root)
+                    && roots.contains(&downloads_root)
+                    && roots.len() == 2
+        ))
+    }));
+    assert!(
+        !env.backend.commands().iter().any(|cmd| matches!(
+            cmd,
+            BackendCommand::Load { .. } | BackendCommand::LoadCached { .. }
+        )),
+        "download rescan must not interrupt playback"
+    );
+    assert_eq!(c.status().unwrap().state, PlaybackState::Playing);
+
+    // The root is already present: another download does not rescan again.
+    env.backend.clear_commands();
+    let dto = run_fake_download(&env, "m4_download", &control, 972);
+    assert_eq!(dto.track_id, 972);
+    thread::sleep(Duration::from_millis(60));
+    assert!(
+        !env.backend
+            .commands()
+            .iter()
+            .any(|cmd| matches!(cmd, BackendCommand::SetLibraryRoots { .. })),
+        "existing downloads root must not trigger duplicate rescans"
+    );
+    server.stop();
+}
+
+// ---------------------------------------------------------------------------
+// P1: recommendation / daily / personal FM / playlist cover RPCs
+// ---------------------------------------------------------------------------
+
+#[test]
+fn online_recommend_daily_fm_and_playlist_cover_forward_through_fake_worker() {
+    let env = env();
+    let config = online_config(&env, true);
+    let (factory, control) = FakeOnlineFactory::new();
+    let mut server = env.start_with_fake_online("p1_feeds", config, factory);
+    let mut c = ctl(&env, "p1_feeds");
+
+    // 1) online_recommend_playlists -> WorkerCommand::RecommendedPlaylists
+    let paths = env.paths.clone();
+    let handle = thread::spawn(move || {
+        let mut client = SessionClient::connect_ctl(&paths, "p1_feeds").unwrap();
+        client.online_recommend_playlists(12)
+    });
+    let (request_id, cmd) = wait_for_worker_command(&control, Duration::from_secs(2), |cmd| {
+        matches!(cmd, WorkerCommand::RecommendedPlaylists { .. })
+    });
+    assert!(
+        matches!(cmd, WorkerCommand::RecommendedPlaylists { limit: 12 }),
+        "{cmd:?}"
+    );
+    let playlist = worker::OnlinePlaylist {
+        id: 501,
+        name: "通勤电波".into(),
+        cover_url: Some("https://p1.music.126.net/pl.jpg".into()),
+        creator: Some("云村".into()),
+        creator_id: Some(9),
+        track_count: 30,
+        play_count: Some(123456),
+        ..worker::OnlinePlaylist::default()
+    };
+    assert!(control.respond(
+        request_id,
+        Ok(WorkerResponse::RecommendedPlaylists(worker::Page {
+            items: vec![playlist],
+            total: None,
+            limit: 12,
+            offset: 0,
+            has_more: false,
+        }))
+    ));
+    let page = handle.join().unwrap().expect("recommended playlists");
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].id, 501);
+    assert_eq!(page.items[0].name, "通勤电波");
+    assert_eq!(
+        page.items[0].cover_url.as_deref(),
+        Some("https://p1.music.126.net/pl.jpg")
+    );
+    assert_eq!(page.items[0].play_count, Some(123456));
+    assert_eq!(page.limit, 12);
+    assert_eq!(page.offset, 0);
+    assert!(page.total.is_none());
+    assert!(!page.has_more);
+
+    // 2) online_daily_songs -> WorkerCommand::DailySongs (refresh ignored)
+    let paths = env.paths.clone();
+    let handle = thread::spawn(move || {
+        let mut client = SessionClient::connect_ctl(&paths, "p1_feeds").unwrap();
+        client.online_daily_songs(false)
+    });
+    let (request_id, cmd) = wait_for_worker_command(&control, Duration::from_secs(2), |cmd| {
+        matches!(cmd, WorkerCommand::DailySongs)
+    });
+    assert!(matches!(cmd, WorkerCommand::DailySongs), "{cmd:?}");
+    let track = worker::OnlineTrack {
+        id: 601,
+        title: "晚风来信".into(),
+        artists: vec![worker::OnlineArtist {
+            id: 7,
+            name: "陈默与潮汐".into(),
+            avatar_url: None,
+        }],
+        album: Some(worker::OnlineAlbumRef {
+            id: 20,
+            name: "沿海公路".into(),
+            cover_url: Some("https://p1.music.126.net/al.jpg".into()),
+        }),
+        duration_ms: 198000,
+        cover_url: Some("https://p1.music.126.net/al.jpg".into()),
+        ..worker::OnlineTrack::default()
+    };
+    assert!(control.respond(
+        request_id,
+        Ok(WorkerResponse::DailySongs(worker::Page {
+            items: vec![track],
+            total: None,
+            limit: 1,
+            offset: 0,
+            has_more: false,
+        }))
+    ));
+    let page = handle.join().unwrap().expect("daily songs");
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].id, 601);
+    assert_eq!(page.items[0].title, "晚风来信");
+    assert_eq!(page.items[0].duration_ms, 198000);
+    assert_eq!(page.limit, 1);
+    assert_eq!(page.offset, 0);
+    assert!(!page.has_more);
+
+    // 3) online_personal_fm -> WorkerCommand::PersonalFm; an unauthenticated
+    // worker error maps to online_auth.
+    let paths = env.paths.clone();
+    let handle = thread::spawn(move || {
+        let mut client = SessionClient::connect_ctl(&paths, "p1_feeds").unwrap();
+        client.online_personal_fm()
+    });
+    let (request_id, cmd) = wait_for_worker_command(&control, Duration::from_secs(2), |cmd| {
+        matches!(cmd, WorkerCommand::PersonalFm)
+    });
+    assert!(matches!(cmd, WorkerCommand::PersonalFm), "{cmd:?}");
+    assert!(control.respond(request_id, Err(WorkerError::NotAuthenticated)));
+    let error = expect_worker_rpc_err(handle.join().unwrap());
+    assert_eq!(error.code, ErrorCode::OnlineAuth);
+    assert!(error.message.contains("not signed in"), "{}", error.message);
+
+    // 4) online_playlist_cover -> WorkerCommand::FetchPlaylistCover
+    let paths = env.paths.clone();
+    let handle = thread::spawn(move || {
+        let mut client = SessionClient::connect_ctl(&paths, "p1_feeds").unwrap();
+        client.online_playlist_cover(
+            77,
+            Some("https://p1.music.126.net/p.jpg?param=300y300"),
+            false,
+        )
+    });
+    let (request_id, cmd) = wait_for_worker_command(&control, Duration::from_secs(2), |cmd| {
+        matches!(cmd, WorkerCommand::FetchPlaylistCover { .. })
+    });
+    match &cmd {
+        WorkerCommand::FetchPlaylistCover {
+            playlist_id,
+            url,
+            refresh,
+        } => {
+            assert_eq!(*playlist_id, 77);
+            assert_eq!(
+                url.as_deref(),
+                Some("https://p1.music.126.net/p.jpg?param=300y300")
+            );
+            assert!(!refresh);
+        }
+        other => panic!("unexpected command {other:?}"),
+    }
+    let cover_path = env.dir.path().join("cache/netease/covers/playlists/77.jpg");
+    assert!(control.respond(
+        request_id,
+        Ok(WorkerResponse::PlaylistCover(worker::PlaylistCover {
+            playlist_id: 77,
+            path: cover_path.clone(),
+            file_type: "jpg".into(),
+            size: 2048,
+            cache_hit: false,
+        }))
+    ));
+    let cover = handle.join().unwrap().expect("playlist cover");
+    assert_eq!(cover.playlist_id, 77);
+    assert_eq!(cover.path, cover_path.to_string_lossy());
+    assert_eq!(cover.file_type, "jpg");
+    assert_eq!(cover.size, 2048);
+    assert!(!cover.cache_hit);
+
+    let status = c.online_status().unwrap();
+    assert!(status.worker_started);
+    assert_eq!(status.requests_sent, 4);
+    server.stop();
+}
+
+#[test]
+fn online_cached_playlist_cover_is_served_without_worker() {
+    let env = env();
+    let config = online_config(&env, false);
+    let cache_dir = env.dir.path().join("cache");
+    let layout = crate::online::cache::CacheLayout::new(&cache_dir);
+    let bytes = b"\xFF\xD8\xFF\xE0playlist-cover";
+    crate::online::cache::store_playlist_cover(&layout, 321, "jpg", bytes).unwrap();
+    let mut server = env.start("p1_playlist_cover", config);
+    let mut c = ctl(&env, "p1_playlist_cover");
+
+    let cover = c.online_playlist_cover(321, None, false).unwrap();
+    assert!(cover.cache_hit);
+    assert_eq!(cover.playlist_id, 321);
+    assert_eq!(
+        cover.path,
+        layout.playlist_cover_path(321, "jpg").to_string_lossy()
+    );
+    assert_eq!(cover.file_type, "jpg");
+    assert_eq!(cover.size, bytes.len() as u64);
+
+    // refresh=true bypasses the cache and is gated while disabled.
+    let error = expect_worker_rpc_err(c.online_playlist_cover(321, None, true));
+    assert_eq!(error.code, ErrorCode::OnlineDisabled);
+    // Cache miss while disabled is likewise gated without starting a worker.
+    let error = expect_worker_rpc_err(c.online_playlist_cover(999, None, false));
+    assert_eq!(error.code, ErrorCode::OnlineDisabled);
+    // Invalid id is rejected locally.
+    let error = expect_worker_rpc_err(c.online_playlist_cover(0, None, false));
+    assert_eq!(error.code, ErrorCode::InvalidArgument);
+
+    let status = c.online_status().unwrap();
+    assert!(!status.worker_started);
+    assert_eq!(status.requests_sent, 0);
+    server.stop();
+}
+
+#[test]
+fn online_read_timeouts_cover_recommend_daily_fm_and_playlist_cover() {
+    for command in [
+        RpcCommand::OnlineRecommendPlaylists { limit: 10 },
+        RpcCommand::OnlineDailySongs { refresh: false },
+        RpcCommand::OnlinePersonalFm,
+        RpcCommand::OnlineLikedSongs,
+        RpcCommand::OnlineSetSongLike {
+            track_id: 77,
+            like: true,
+        },
+        RpcCommand::OnlinePlaylistCover {
+            playlist_id: 1,
+            url: None,
+            refresh: false,
+        },
+    ] {
+        assert_eq!(
+            online_timeout_for(&command),
+            super::client::ONLINE_READ_TIMEOUT,
+            "{command:?}"
+        );
+    }
+}
+
+/// Like `wait_for_worker_command` but only considers commands appended
+/// after `skip`, so repeated variants (two `LikedSongs` calls) each wait
+/// for their own fresh command instead of matching an earlier one.
+fn wait_for_worker_command_after<F: Fn(&WorkerCommand) -> bool>(
+    control: &FakeOnlineControl,
+    skip: usize,
+    timeout: Duration,
+    predicate: F,
+) -> (u64, WorkerCommand) {
+    let mut found: Option<(u64, WorkerCommand)> = None;
+    let ok = wait_until(timeout, || {
+        if let Some(pair) = control
+            .commands()
+            .into_iter()
+            .skip(skip)
+            .find(|(_, command)| predicate(command))
+        {
+            found = Some(pair);
+            true
+        } else {
+            false
+        }
+    });
+    assert!(
+        ok,
+        "expected worker command was not observed after {skip}; saw {:?}",
+        control.commands()
+    );
+    found.expect("worker command")
+}
+
+#[test]
+fn online_liked_songs_and_set_song_like_forward_through_fake_worker() {
+    let env = env();
+    let config = online_config(&env, true);
+    let (factory, control) = FakeOnlineFactory::new();
+    let mut server = env.start_with_fake_online("p5_liked", config, factory);
+    let mut c = ctl(&env, "p5_liked");
+
+    // 1) online_liked_songs -> WorkerCommand::LikedSongs
+    let paths = env.paths.clone();
+    let handle = thread::spawn(move || {
+        let mut client = SessionClient::connect_ctl(&paths, "p5_liked").unwrap();
+        client.online_liked_songs()
+    });
+    let (request_id, cmd) = wait_for_worker_command(&control, Duration::from_secs(2), |cmd| {
+        matches!(cmd, WorkerCommand::LikedSongs)
+    });
+    assert!(matches!(cmd, WorkerCommand::LikedSongs), "{cmd:?}");
+    assert!(control.respond(request_id, Ok(WorkerResponse::LikedSongs(vec![3, 42, 9001]))));
+    let liked = handle.join().unwrap().expect("liked songs");
+    assert_eq!(liked.ids, vec![3, 42, 9001]);
+
+    // 2) unauthenticated worker error maps to online_auth
+    let seen = control.commands().len();
+    let paths = env.paths.clone();
+    let handle = thread::spawn(move || {
+        let mut client = SessionClient::connect_ctl(&paths, "p5_liked").unwrap();
+        client.online_liked_songs()
+    });
+    let (request_id, cmd) =
+        wait_for_worker_command_after(&control, seen, Duration::from_secs(2), |cmd| {
+            matches!(cmd, WorkerCommand::LikedSongs)
+        });
+    assert!(matches!(cmd, WorkerCommand::LikedSongs), "{cmd:?}");
+    assert!(control.respond(request_id, Err(WorkerError::NotAuthenticated)));
+    let error = expect_worker_rpc_err(handle.join().unwrap());
+    assert_eq!(error.code, ErrorCode::OnlineAuth);
+    assert!(error.message.contains("not signed in"), "{}", error.message);
+
+    // 3) online_set_song_like -> WorkerCommand::SetSongLike (like)
+    let seen = control.commands().len();
+    let paths = env.paths.clone();
+    let handle = thread::spawn(move || {
+        let mut client = SessionClient::connect_ctl(&paths, "p5_liked").unwrap();
+        client.online_set_song_like(77, true)
+    });
+    let (request_id, cmd) =
+        wait_for_worker_command_after(&control, seen, Duration::from_secs(2), |cmd| {
+            matches!(cmd, WorkerCommand::SetSongLike { .. })
+        });
+    assert!(
+        matches!(
+            cmd,
+            WorkerCommand::SetSongLike {
+                track_id: 77,
+                like: true
+            }
+        ),
+        "{cmd:?}"
+    );
+    assert!(control.respond(
+        request_id,
+        Ok(WorkerResponse::SongLike {
+            track_id: 77,
+            liked: true,
+        })
+    ));
+    let dto = handle.join().unwrap().expect("set song like");
+    assert_eq!(
+        dto,
+        OnlineSongLikeDto {
+            track_id: 77,
+            liked: true
+        }
+    );
+
+    // 4) unlike (like=false) round-trips the echoed state.
+    let seen = control.commands().len();
+    let paths = env.paths.clone();
+    let handle = thread::spawn(move || {
+        let mut client = SessionClient::connect_ctl(&paths, "p5_liked").unwrap();
+        client.online_set_song_like(77, false)
+    });
+    let (request_id, cmd) =
+        wait_for_worker_command_after(&control, seen, Duration::from_secs(2), |cmd| {
+            matches!(cmd, WorkerCommand::SetSongLike { .. })
+        });
+    assert!(
+        matches!(
+            cmd,
+            WorkerCommand::SetSongLike {
+                track_id: 77,
+                like: false
+            }
+        ),
+        "{cmd:?}"
+    );
+    assert!(control.respond(
+        request_id,
+        Ok(WorkerResponse::SongLike {
+            track_id: 77,
+            liked: false,
+        })
+    ));
+    let dto = handle.join().unwrap().expect("unlike");
+    assert_eq!(
+        dto,
+        OnlineSongLikeDto {
+            track_id: 77,
+            liked: false
+        }
+    );
+
+    // 5) non-positive track id is rejected locally without sending a command.
+    let error = expect_worker_rpc_err(c.online_set_song_like(0, true));
+    assert_eq!(error.code, ErrorCode::InvalidArgument);
+
+    let status = c.online_status().unwrap();
+    assert!(status.worker_started);
+    assert_eq!(status.requests_sent, 4);
+    server.stop();
+}
+
 

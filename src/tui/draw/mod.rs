@@ -1,13 +1,13 @@
-//! Frame rendering (design §2, §4, §6).
+//! Frame rendering for Cloud II (design §4.1 z-order).
 //!
-//! Layer order follows design §6.7: background, panels, content, focus, scrim,
-//! overlay, toast. The cover rectangle is cleared last inside the STAGE pass so
-//! hard constraint H1 (no background, no glyph) always holds.
+//! Order: base room (home or full page) → sheets → modals → transport bar →
+//! toast. Layer stack decisions live in `model`; this module only paints.
 
 pub mod file_picker;
 pub mod footer;
 pub mod header;
 pub mod list;
+pub mod online;
 pub mod overlays;
 pub mod pages;
 pub mod queue;
@@ -18,16 +18,15 @@ use std::time::Instant;
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Clear, Paragraph, Widget};
+use ratatui::style::{Modifier, Style};
 use ratatui::Frame;
 
 use super::cover::{CoverEngine, CoverState};
-use super::layout::Layout;
+use super::layout::{Layout, SizeClass};
 use super::model::Model;
-use super::style::Palette;
+use super::overlay::{Overlay, OverlayKind};
 use super::text;
+use crate::theme::TokenId;
 
 pub struct DrawCtx<'a> {
     pub layout: &'a Layout,
@@ -37,147 +36,151 @@ pub struct DrawCtx<'a> {
 
 /// Render one frame.
 pub fn draw(frame: &mut Frame, model: &mut Model, layout: &Layout, cover: &CoverEngine, now: Instant) {
-    if layout.tiny {
-        pages::draw_tiny(frame, model, layout);
+    let (cols, rows) = (layout.cols, layout.rows);
+    let buf = frame.buffer_mut();
+    if layout.size == SizeClass::TooSmall || cols == 0 || rows == 0 {
+        pages::draw_too_small(buf, model, cols, rows);
         return;
     }
-    if layout.too_small || !layout.is_usable() {
-        pages::draw_too_small(frame, model, layout);
+    let ctx = DrawCtx { layout, cover, now };
+    // Backdrop-only preview: no chrome at all, just the active slot's backdrop.
+    if model.bg_preview.active {
+        settings::draw_bg_preview(buf, model, &ctx);
         return;
     }
+    let layers = model.overlays.items();
+    // Topmost full-window page owns the base room (so a stage stacked over
+    // another full page renders the stage; popping it restores that page).
+    let base_full = layers.iter().rposition(|o| o.kind() == OverlayKind::FullPage);
 
-    let settings_view = model.view == crate::core::view::BrowseView::Settings;
-    if settings_view {
-        super::settings::normalize(model);
-        super::settings::sync_scroll(model, super::settings::visible_rows(layout));
-    } else if let Some(rect) = layout.list {
-        model.sync_offset(rect.height.saturating_sub(1));
+    match base_full.map(|i| &layers[i]) {
+        Some(Overlay::Stage) => stage::draw(buf, model, &ctx),
+        Some(page) => overlays::draw_page(buf, model, &ctx, page),
+        None => list::draw(buf, model, &ctx),
     }
-    // Sync the queue window height while the expanded queue panel is shown.
-    if let Some(panel) = queue::panel_rect(model, layout) {
-        if let Some(rows) = queue::rows_rect_in(panel) {
-            model.sync_queue_offset(rows.height);
+    let start = base_full.map(|i| i + 1).unwrap_or(0);
+    for layer in &layers[start..] {
+        match layer.kind() {
+            OverlayKind::FullPage => overlays::draw_page(buf, model, &ctx, layer),
+            OverlayKind::Sheet => queue::draw_sheet(buf, model, &ctx, layer),
+            OverlayKind::Modal => overlays::draw_modal(buf, model, &ctx, layer),
         }
     }
-
-    let ctx = DrawCtx {
-        layout,
-        cover,
-        now,
-    };
-
-    header::draw(frame, model, &ctx);
-    if let Some(rect) = layout.sep_top {
-        rule(frame, model, rect);
+    if model.transport_visible() {
+        footer::draw(buf, model, &ctx);
     }
-    if settings_view {
-        settings::draw(frame, model, &ctx);
-    } else if model.library.tracks.is_empty() && model.rows.is_empty() {
-        pages::draw_welcome(frame, model, layout);
-    } else {
-        list::draw(frame, model, &ctx);
-    }
-    stage::draw(frame, model, &ctx);
-    queue::draw(frame, model, &ctx);
-    if let Some(rect) = layout.left_divider {
-        vertical_divider(frame, model, rect);
-    }
-    if let Some(rect) = layout.sep_bottom {
-        rule(frame, model, rect);
-    }
-    footer::draw(frame, model, &ctx);
-    overlays::draw(frame, model, &ctx);
+    overlays::draw_toast(buf, model, &ctx);
 }
 
-/// Vertical pane divider / edge handle between the left pane and the stage.
-pub fn vertical_divider(frame: &mut Frame, model: &Model, rect: Rect) {
-    if rect.width == 0 || rect.height == 0 {
+// ---- primitives -----------------------------------------------------------
+
+/// Fill a rect with a style (glyphs untouched).
+pub fn fill(buf: &mut Buffer, rect: Rect, style: Style) {
+    let area = rect.intersection(*buf.area());
+    if area.width == 0 || area.height == 0 {
         return;
     }
-    let pal = &model.palette;
-    let dragging = model.drag_handle == super::model::DragHandle::LeftDivider;
-    let style = if dragging {
-        bold(pal.fg(crate::theme::TokenId::AccentPrimary))
-    } else if model.left_collapsed || model.stage_collapsed {
-        pal.fg(crate::theme::TokenId::BorderStrong)
-    } else {
-        pal.fg(crate::theme::TokenId::BorderSubtle)
-    };
-    let glyph = model.glyphs.vline();
-    for y in rect.y..rect.y + rect.height {
-        let row = Row::new().text(glyph, style, 1).finish(1);
-        put(frame, Rect::new(rect.x, y, 1, 1), row);
-    }
-}
-
-/// Horizontal rule between the bands (design §3.3).
-pub fn rule(frame: &mut Frame, model: &Model, rect: Rect) {
-    let glyph = model.glyphs.hline().to_string();
-    let style = model.palette.fg(super::super::theme::TokenId::BorderSubtle);
-    let line = Line::from(Span::styled(glyph.repeat(rect.width as usize), style));
-    put(frame, rect, line);
-}
-
-/// Write one line into a rect (clipped, no wrapping).
-pub fn put(frame: &mut Frame, rect: Rect, line: Line<'static>) {
-    if rect.width == 0 || rect.height == 0 {
-        return;
-    }
-    Paragraph::new(line).render(rect, frame.buffer_mut());
-    seal_wide_cells(frame.buffer_mut(), rect);
-}
-
-/// `Buffer::set_stringn` resets every cell a wide grapheme covers, which would
-/// punch a transparent hole into an opaque panel, toast or scrim (design §6.7
-/// L5). Hand those cells the background of the glyph that hides them; a cell
-/// that was already `Reset` (the cover rectangle, H1) stays untouched.
-fn seal_wide_cells(buf: &mut Buffer, rect: Rect) {
-    let area = rect.intersection(buf.area);
     for y in area.top()..area.bottom() {
         for x in area.left()..area.right() {
-            let width = text::width(buf[(x, y)].symbol());
-            if width < 2 {
-                continue;
-            }
-            let bg = buf[(x, y)].bg;
-            if bg == Color::Reset {
-                continue;
-            }
-            for offset in 1..width as u16 {
-                let next = x + offset;
-                if next >= area.right() {
-                    break;
-                }
-                let cell = &mut buf[(next, y)];
-                if cell.bg == Color::Reset {
-                    cell.bg = bg;
-                }
-            }
+            buf[(x, y)].set_style(style);
         }
     }
 }
 
-/// Fill a rect with a style without touching the glyphs.
-pub fn fill(frame: &mut Frame, rect: Rect, style: Style) {
+/// Fill a rect with a style and blank glyphs (opaque surface).
+pub fn clear_fill(buf: &mut Buffer, rect: Rect, style: Style) {
+    let area = rect.intersection(*buf.area());
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    for y in area.top()..area.bottom() {
+        for x in area.left()..area.right() {
+            let cell = &mut buf[(x, y)];
+            cell.reset();
+            cell.set_symbol(" ");
+            cell.set_style(style);
+        }
+    }
+}
+
+/// Reset every cell of a rect to an empty transparent cell (cover hole).
+pub fn reset_cells(buf: &mut Buffer, rect: Rect) {
+    let area = rect.intersection(*buf.area());
+    for y in area.top()..area.bottom() {
+        for x in area.left()..area.right() {
+            buf[(x, y)].reset();
+        }
+    }
+}
+
+/// One horizontal rule across `rect.x..rect.x+rect.width`.
+pub fn rule(buf: &mut Buffer, rect: Rect, style: Style, glyph: &str) {
     if rect.width == 0 || rect.height == 0 {
         return;
     }
-    frame.buffer_mut().set_style(rect, style);
+    let y = rect.y;
+    let area = *buf.area();
+    if y < area.top() || y >= area.bottom() {
+        return;
+    }
+    let x0 = rect.x.max(area.left());
+    let x1 = (rect.x + rect.width).min(area.right());
+    if x0 >= x1 {
+        return;
+    }
+    for x in x0..x1 {
+        let cell = &mut buf[(x, y)];
+        cell.set_symbol(glyph);
+        cell.set_style(style);
+    }
 }
 
-/// Reset every cell of a rect to `Cell::EMPTY` (bg = Reset, no glyph).
-pub fn clear(frame: &mut Frame, rect: Rect) {
+/// Write text clipped to `max` columns; returns columns used.
+pub fn put_text(buf: &mut Buffer, x: u16, y: u16, max: u16, value: &str, style: Style) -> u16 {
+    if max == 0 {
+        return 0;
+    }
+    let area = *buf.area();
+    if y < area.top() || y >= area.bottom() || x >= area.right() {
+        return 0;
+    }
+    let max = max.min(area.right() - x);
+    let cut = text::truncate(value, max as usize);
+    let width = text::width(&cut) as u16;
+    buf.set_stringn(x, y, &cut, max as usize, style);
+    width
+}
+
+/// Write text right-aligned so it ends at `end_x` (exclusive), clipped to `max`.
+pub fn put_right(buf: &mut Buffer, end_x: u16, y: u16, max: u16, value: &str, style: Style) -> u16 {
+    let width = text::width(value).min(max as usize) as u16;
+    let x = end_x.saturating_sub(width);
+    put_text(buf, x, y, width.max(1), value, style)
+}
+
+/// Write text centred inside `rect` on row `y`.
+pub fn put_center(buf: &mut Buffer, rect: Rect, y: u16, value: &str, style: Style) {
+    let width = text::width(value).min(rect.width as usize) as u16;
+    let x = rect.x + rect.width.saturating_sub(width) / 2;
+    put_text(buf, x, y, width.max(1), value, style);
+}
+
+
+// ---- row builder (used by the file picker renderer) -----------------------
+
+/// Write one clipped, pre-styled line into a rect.
+pub fn put(buf: &mut Buffer, rect: Rect, line: ratatui::text::Line<'static>) {
     if rect.width == 0 || rect.height == 0 {
         return;
     }
-    frame.render_widget(Clear, rect);
+    use ratatui::widgets::{Paragraph, Widget};
+    Paragraph::new(line).render(rect, buf);
 }
 
-/// Column builder: appends styled text with display-width accounting and pads
-/// to the requested width so no stale glyph survives underneath.
+/// Column builder with display-width accounting, padding to a fixed width.
 #[derive(Debug, Default)]
 pub struct Row {
-    spans: Vec<Span<'static>>,
+    spans: Vec<ratatui::text::Span<'static>>,
     used: usize,
 }
 
@@ -190,30 +193,22 @@ impl Row {
         self.used
     }
 
-    /// Append text, truncating to `max` columns.
     pub fn text(mut self, value: &str, style: Style, max: usize) -> Self {
         if max == 0 {
             return self;
         }
         let piece = text::truncate(value, max);
         self.used += text::width(&piece);
-        self.spans.push(Span::styled(piece, style));
+        self.spans.push(ratatui::text::Span::styled(piece, style));
         self
-    }
-
-    /// Append text truncated to the remaining columns of `limit`.
-    pub fn text_fit(self, value: &str, style: Style, limit: usize) -> Self {
-        let remaining = limit.saturating_sub(self.used);
-        self.text(value, style, remaining)
     }
 
     pub fn spaces(mut self, count: usize) -> Self {
         self.used += count;
-        self.spans.push(Span::raw(" ".repeat(count)));
+        self.spans.push(ratatui::text::Span::raw(" ".repeat(count)));
         self
     }
 
-    /// Pad with spaces until column `col`.
     pub fn pad_to(mut self, col: usize) -> Self {
         let used = self.used;
         if col > used {
@@ -222,39 +217,122 @@ impl Row {
         self
     }
 
-    pub fn span(mut self, span: Span<'static>) -> Self {
+    pub fn span(mut self, span: ratatui::text::Span<'static>) -> Self {
         self.used += text::width(span.content.as_ref());
         self.spans.push(span);
         self
     }
 
-    /// Reversed tag chip (design §3.1).
-    pub fn tag(self, palette: &Palette, label: &str, token: super::super::theme::TokenId) -> Self {
-        let text_value = palette.tag_text(label, token);
-        let style = if palette.paints() {
-            palette.tag(token)
-        } else {
-            Style::default().add_modifier(Modifier::BOLD)
-        };
-        self.span(Span::styled(text_value, style))
-    }
-
-    /// Finish, padding to `width` columns.
-    pub fn finish(mut self, width: usize) -> Line<'static> {
+    pub fn finish(mut self, width: usize) -> ratatui::text::Line<'static> {
         let used = self.used;
         if used < width {
             self = self.spaces(width - used);
         }
-        Line::from(self.spans)
+        ratatui::text::Line::from(self.spans)
     }
 }
 
-/// Style helper: bold on top of a token foreground.
+// ---- shared style helpers -------------------------------------------------
+
 pub fn bold(style: Style) -> Style {
     style.add_modifier(Modifier::BOLD)
+}
+
+/// Foreground/background pair where the base surface stays transparent while
+/// a Kitty background image layer is visible (design §4.1: empty cells let the
+/// normal/stage backdrop show through).
+pub fn surface_style(model: &Model, fg: TokenId, bg: TokenId) -> Style {
+    if model.background_image_active && bg == TokenId::BgBase {
+        model.palette.fg(fg)
+    } else {
+        model.palette.pair(fg, bg)
+    }
 }
 
 /// Cover rectangle is showing a real image this frame.
 pub fn image_visible(cover: &CoverEngine) -> bool {
     matches!(cover.state(), CoverState::Ready) && cover.graphics.is_graphics()
+}
+
+/// Playing bar row 0 used by full-window pages and the stage (design §3.3).
+pub fn playing_bar(buf: &mut Buffer, model: &Model, _ctx: &DrawCtx, width: u16, right_text: &str) {
+    let pal = &model.palette;
+    let style = pal.pair(TokenId::TextSecondary, TokenId::BgSurface);
+    fill(buf, Rect::new(0, 0, width, 1), style);
+    let state = model
+        .status
+        .as_ref()
+        .map(|s| s.state)
+        .unwrap_or(crate::daemon::PlaybackState::Stopped);
+    let playing = state == crate::daemon::PlaybackState::Playing;
+    let paused = state == crate::daemon::PlaybackState::Paused;
+    let lang = model.lang;
+    let dot = if playing { "●" } else if paused { "▮" } else { "○" };
+    let lead = if playing {
+        super::strings::tr(lang, "正在播放", "Now playing")
+    } else if paused {
+        super::strings::tr(lang, "已暂停", "Paused")
+    } else {
+        super::strings::tr(lang, "空闲", "Idle")
+    };
+    let mut x = 1;
+    let dot_style = if playing {
+        pal.fg(TokenId::StatePlaying)
+    } else {
+        pal.fg(TokenId::TextMuted)
+    };
+    x += put_text(buf, x, 0, width.saturating_sub(x), dot, bold(dot_style));
+    x += put_text(buf, x, 0, width.saturating_sub(x), " ", style);
+    x += put_text(buf, x, 0, width.saturating_sub(x), lead, bold(pal.fg(TokenId::TextPrimary)));
+    x += put_text(buf, x, 0, width.saturating_sub(x), "  ", style);
+    let (title, artist) = model
+        .status
+        .as_ref()
+        .and_then(|s| s.track.as_ref())
+        .map(|t| (t.title.clone(), t.artist.clone()))
+        .unwrap_or_else(|| (super::strings::tr(lang, "未在播放", "Nothing playing").to_string(), String::new()));
+    let now = if artist.is_empty() { title.clone() } else { format!("{title} — {artist}") };
+    let time = format!("{} / {}", super::draw::fmt_time(model.position_ms()), super::draw::fmt_time(model.duration_ms()));
+    let right_w = text::width(right_text).min(width as usize) as u16;
+    let reserve = right_w + text::width(&time) as u16 + 4;
+    let max_now = width.saturating_sub(x).saturating_sub(reserve);
+    x += put_text(buf, x, 0, max_now, &now, pal.fg(TokenId::TextPrimary));
+    let time_x = width.saturating_sub(right_w + 2 + text::width(&time) as u16 + 1);
+    if time_x > x {
+        put_text(buf, time_x, 0, text::width(&time) as u16, &time, pal.fg(TokenId::TextSecondary));
+    }
+    if !right_text.is_empty() {
+        put_text(buf, width.saturating_sub(right_w + 1), 0, right_w, right_text, pal.fg(TokenId::TextMuted));
+    }
+}
+
+/// `m:ss` / `h:mm:ss` time format from config.
+pub fn fmt_time_config(ms: u64, format: crate::config::TimeFormat) -> String {
+    let total = ms / 1000;
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    match format {
+        crate::config::TimeFormat::HhMmSs => format!("{h}:{m:02}:{s:02}"),
+        crate::config::TimeFormat::MmSs => format!("{m:02}:{s:02}"),
+        crate::config::TimeFormat::Auto => {
+            if h > 0 {
+                format!("{h}:{m:02}:{s:02}")
+            } else {
+                format!("{m}:{s:02}")
+            }
+        }
+    }
+}
+
+pub fn fmt_time(ms: u64) -> String {
+    let total = ms / 1000;
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
 }

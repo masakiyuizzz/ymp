@@ -13,11 +13,14 @@
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 
+use crate::config::EqualizerSettings;
 use crate::core::{LibrarySnapshot, Track};
+use crate::online::Quality as OnlineQualityTier;
 use super::actor::ActorMsg;
 
 /// Control commands the actor sends to the playback engine.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Not Eq: SetEqualizer carries f32 gains.
+#[derive(Debug, Clone, PartialEq)]
 pub enum BackendCommand {
     /// Load a track into the engine. position_ms is the starting position;
     /// autoplay=false loads it paused. This is the only command that changes
@@ -27,13 +30,30 @@ pub enum BackendCommand {
         position_ms: u64,
         autoplay: bool,
     },
+    /// Load a remote track from the cached audio file the actor already
+    /// resolved (keeps cache-tier selection in one place so the backend never
+    /// picks a different quality than the actor/worker decided).
+    LoadCached {
+        track: Track,
+        cached_path: PathBuf,
+        position_ms: u64,
+        autoplay: bool,
+    },
     Play,
     Pause,
     Stop,
     Seek { position_ms: u64 },
     SetVolume { volume: u8, muted: bool },
+    /// Apply a validated equalizer snapshot at runtime (no config write; the
+    /// caller persists it to config.toml).
+    SetEqualizer(EqualizerSettings),
     /// Preload the queue's next track for gapless playback (None clears it).
     SetNext { track: Option<Track> },
+    /// Preload an actor-resolved cached file for a remote successor.
+    SetNextCached { track: Track, cached_path: PathBuf },
+    /// Update the online quality tier used when a remote track is resolved
+    /// directly by the backend (kept in sync by `online_set_quality`).
+    SetOnlineQuality { quality: OnlineQualityTier },
     /// Update the effective library roots (CLI paths / restored snapshot).
     /// Implementations refresh their index without touching the playback queue.
     SetLibraryRoots { roots: Vec<PathBuf> },

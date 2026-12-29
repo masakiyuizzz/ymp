@@ -50,6 +50,7 @@ pub fn build(model: &Model) -> Vec<HelpGroup> {
 
 /// The four mandatory path lines at the bottom of the help overlay
 /// (design §4.14).
+#[allow(dead_code)]
 pub fn path_block(lang: crate::i18n::Lang) -> Vec<(&'static str, &'static str)> {
     use crate::i18n::Lang::*;
     match lang {

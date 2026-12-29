@@ -22,71 +22,70 @@ use crate::theme::{BackgroundSpec, ThemeSource};
 
 use super::anim::Anim;
 use super::input::KeyMap;
-use super::overlay::{Overlay, OverlayStack};
-use super::settings::{SettingsState, SliderKind};
+use super::online::OnlineState;
+use super::overlay::{Overlay, OverlayKind, OverlayStack};
+use super::settings::SettingsState;
+use super::strings::tr_owned;
 use super::spectrum::Spectrum;
 use super::style::{Glyphs, Palette};
 
-/// Layout facts the input layer needs (refreshed once per frame).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct LayoutHint {
-    pub left_visible: bool,
-    pub stage_visible: bool,
-    /// Queue panel is expanded and visible (not hidden by view).
-    pub queue_visible: bool,
-    /// Current view allows the queue panel at all.
-    pub queue_available: bool,
-    pub left_collapsed: bool,
-    pub stage_collapsed: bool,
-}
-
-/// What a mouse drag is currently moving.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum DragHandle {
-    #[default]
-    None,
-    /// Left pane width divider (also the edge handle when collapsed).
-    LeftDivider,
-    /// Horizontal divider above the queue panel (or its collapsed bar).
-    QueueDivider,
-    /// A settings page slider.
-    SettingsSlider(SliderKind),
-}
-
-/// Focus areas (design §2.5).
+/// Music source shown in the top bar capsule (design §3.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Focus {
-    List,
-    Stage,
-    Queue,
+pub enum Source {
+    Local,
+    Online,
 }
 
-impl Focus {
-    pub fn next(self, has_queue: bool) -> Focus {
+impl Source {
+    pub fn other(self) -> Source {
         match self {
-            Focus::List => Focus::Stage,
-            Focus::Stage => {
-                if has_queue {
-                    Focus::Queue
-                } else {
-                    Focus::List
-                }
-            }
-            Focus::Queue => Focus::List,
+            Source::Local => Source::Online,
+            Source::Online => Source::Local,
+        }
+    }
+}
+
+/// Stage lyric display state (design §10): `y` cycles these four.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LyricMode {
+    /// Word-by-word (YRC) + translation.
+    Both,
+    /// Word-by-word only.
+    Word,
+    /// Whole-line sweep, no translation.
+    Line,
+    /// Hidden.
+    Off,
+}
+
+impl LyricMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Both => Self::Word,
+            Self::Word => Self::Line,
+            Self::Line => Self::Off,
+            Self::Off => Self::Both,
         }
     }
 
-    pub fn prev(self, has_queue: bool) -> Focus {
-        match self {
-            Focus::List => {
-                if has_queue {
-                    Focus::Queue
-                } else {
-                    Focus::Stage
-                }
-            }
-            Focus::Stage => Focus::List,
-            Focus::Queue => Focus::Stage,
+    pub fn translation(self) -> bool {
+        matches!(self, Self::Both)
+    }
+
+    pub fn words(self) -> bool {
+        matches!(self, Self::Both | Self::Word)
+    }
+
+    pub fn label(self, lang: Lang) -> &'static str {
+        match (self, lang) {
+            (Self::Both, Lang::Cn) => "逐字 + 翻译",
+            (Self::Both, Lang::En) => "words + translation",
+            (Self::Word, Lang::Cn) => "逐字",
+            (Self::Word, Lang::En) => "words",
+            (Self::Line, Lang::Cn) => "整行",
+            (Self::Line, Lang::En) => "whole line",
+            (Self::Off, Lang::Cn) => "关闭",
+            (Self::Off, Lang::En) => "off",
         }
     }
 }
@@ -171,6 +170,21 @@ pub struct ModelInit {
     pub background: Option<BackgroundSpec>,
 }
 
+/// Backdrop-only preview mode (settings › appearance › 预览背景): the whole
+/// window shows nothing but the active background slot so position, scale,
+/// fit and dim can be tuned without any chrome in the way.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BgPreviewState {
+    pub active: bool,
+    /// 0 = normal slot, 1 = stage slot.
+    pub slot: usize,
+    /// True while the preview is held open by a mouse press (release exits).
+    pub held: bool,
+    /// Transient one-line bottom hint (values, or why a key did nothing).
+    pub hint: Option<String>,
+    pub hint_until: Option<Instant>,
+}
+
 pub struct Model {
     pub cfg: Config,
     pub lang: Lang,
@@ -208,26 +222,11 @@ pub struct Model {
     pub follow: bool,
     pub sort: Option<LibrarySort>,
 
-    pub focus: Focus,
-    pub layout_hint: LayoutHint,
     pub show_cover: bool,
     pub show_spectrum: bool,
     pub show_lyrics: bool,
 
-    /// Left pane collapsed to its edge handle (s button restores it).
-    pub left_collapsed: bool,
-    /// Last user-chosen left width (None = responsive default).
-    pub left_pref: Option<u16>,
-    /// Stage pane collapsed to its edge handle (t restores it).
-    pub stage_collapsed: bool,
-    /// Queue panel expanded below the list (v toggles it).
-    pub queue_expanded: bool,
-    /// Last user-chosen expanded queue height (rows incl. header).
-    pub queue_pref_height: Option<u16>,
-    pub drag_handle: DragHandle,
     pub settings: SettingsState,
-    /// Background image candidates found in backgrounds/ (refreshed on entry).
-    pub backgrounds: Vec<String>,
     /// Last folder confirmed in a file picker (fallback starting folder).
     pub file_picker_last_dir: Option<PathBuf>,
 
@@ -237,10 +236,20 @@ pub struct Model {
 
     pub lyrics: crate::core::lyrics::Lyrics,
     pub lyrics_path: Option<String>,
-    pub lyrics_manual_until: Option<Instant>,
-    pub lyrics_scroll: usize,
 
     pub spectrum: Spectrum,
+    /// Cloud II view state (top bar source, home tab, stage lyrics).
+    pub source: Source,
+    pub home_playlists: bool,
+    pub home_playlist_sel: usize,
+    pub lyric_mode: LyricMode,
+    pub lyric_follow: bool,
+    pub stage_auto_scroll: usize,
+    pub stage_cover: bool,
+    pub visual_phase: f32,
+    pub pulse_at: Option<Instant>,
+    /// Online provider UI state (auth, catalog pages, downloads, outbox).
+    pub online: OnlineState,
     pub toasts: Vec<Toast>,
     pub banner: Option<Banner>,
     /// Background image from the active theme (raw spec, resolved at render).
@@ -248,9 +257,29 @@ pub struct Model {
     /// True while the Kitty background image is actually shown this frame
     /// (the renderer then leaves base cells at the terminal default bg).
     pub background_image_active: bool,
+    /// True when the launch resolved the Kitty image backend (background
+    /// images can show). Non-Kitty / Blocks terminals get a one-shot hint.
+    pub bg_supported: bool,
+    pub bg_skip_notified_normal: bool,
+    pub bg_skip_notified_stage: bool,
+    /// Backdrop-only preview mode (whole window = active background slot).
+    pub bg_preview: BgPreviewState,
     /// True while the progress bar is being dragged (preview only, commit on
     /// mouse release).
     pub dragging_progress: bool,
+    /// True while the transport volume readout is being dragged (preview only,
+    /// commit on mouse release).
+    pub dragging_volume: bool,
+    /// Previewed volume (0..=100, snapped to 5% steps) while dragging.
+    pub drag_volume: Option<u8>,
+    /// Volume slider widget rect shared by the transport bar and the stage
+    /// page (the rect the pointer started dragging on; see
+    /// `footer::draw_volume_widget`). Cleared on release.
+    pub volume_drag_rect: Option<ratatui::layout::Rect>,
+    /// Settings slider being dragged: (section, row); commit on mouse release.
+    pub dragging_slider: Option<(usize, usize)>,
+    /// True once the dragged settings slider value actually changed.
+    pub drag_slider_changed: bool,
     pub overlays: OverlayStack,
     pub anim: Anim,
     pub new_tags: HashMap<String, Instant>,
@@ -282,9 +311,11 @@ impl Model {
             background,
         } = init;
         let spectrum = Spectrum::new(spectrum_bands, cfg.graphics.spectrum_smoothing);
+        let bg_supported = caps.kitty;
         let show_cover = cfg.graphics.cover;
         let show_spectrum = cfg.graphics.spectrum;
         let show_lyrics = cfg.lyrics.enabled;
+        let cfg_follow = cfg.ui.lyrics_follow;
         Model {
             cfg,
             lang,
@@ -329,32 +360,40 @@ impl Model {
             list_height: 0,
             follow: true,
             sort: None,
-            focus: Focus::List,
-            layout_hint: LayoutHint::default(),
             show_cover,
             show_spectrum,
             show_lyrics,
-            left_collapsed: false,
-            left_pref: None,
-            stage_collapsed: false,
-            queue_expanded: false,
-            queue_pref_height: None,
-            drag_handle: DragHandle::None,
             settings: SettingsState::default(),
-            backgrounds: Vec::new(),
             file_picker_last_dir: None,
             queue_sel: 0,
             queue_offset: 0,
             queue_height: 0,
             lyrics: crate::core::lyrics::Lyrics::empty(0),
             lyrics_path: None,
-            lyrics_manual_until: None,
-            lyrics_scroll: 0,
             spectrum,
+            source: Source::Local,
+            home_playlists: false,
+            home_playlist_sel: 0,
+            lyric_mode: LyricMode::Both,
+            lyric_follow: cfg_follow,
+            stage_auto_scroll: 0,
+            stage_cover: show_cover,
+            visual_phase: 0.0,
+            pulse_at: None,
+            online: OnlineState::default(),
             toasts: Vec::new(),
             banner: None,
             background_image_active: false,
+            bg_supported,
+            bg_skip_notified_normal: false,
+            bg_skip_notified_stage: false,
+            bg_preview: BgPreviewState::default(),
             dragging_progress: false,
+            dragging_volume: false,
+            drag_volume: None,
+            volume_drag_rect: None,
+            dragging_slider: None,
+            drag_slider_changed: false,
             overlays: OverlayStack::new(),
             anim: Anim::new(animations),
             new_tags: HashMap::new(),
@@ -522,8 +561,7 @@ impl Model {
         }
         if track_changed {
             self.reload_lyrics();
-            self.lyrics_scroll = 0;
-            self.lyrics_manual_until = None;
+            self.online_on_track_changed(now);
             if self.follow {
                 self.select_current_track();
             }
@@ -553,14 +591,9 @@ impl Model {
             Some(track) => crate::core::lyrics::load_lyrics_for_track(&track, &self.cfg.lyrics),
             None => crate::core::lyrics::Lyrics::empty(self.cfg.lyrics.offset_ms),
         };
-        self.lyrics_scroll = 0;
     }
 
     // ---- selection -------------------------------------------------------
-
-    pub fn row_count(&self) -> usize {
-        self.rows.len()
-    }
 
     pub fn selected_row(&self) -> Option<&Row> {
         self.rows.get(self.sel)
@@ -718,12 +751,6 @@ impl Model {
         self.rebuild_rows();
     }
 
-    pub fn commit_search(&mut self) {
-        self.searching = false;
-        self.filter_active = !self.query.trim().is_empty();
-        self.dirty = true;
-    }
-
     pub fn clear_filter(&mut self) {
         self.searching = false;
         self.filter_active = false;
@@ -793,21 +820,6 @@ impl Model {
         parts
     }
 
-    /// Wheel scrolling over the lyrics panel: starts from the currently
-    /// displayed top line, clamps to the last line and switches to manual
-    /// scrolling for three seconds.
-    pub fn scroll_lyrics_from(&mut self, base: usize, delta: i32, now: Instant) {
-        let total = self.lyrics.lines.len().max(self.lyrics.plain.len());
-        if total == 0 {
-            return;
-        }
-        let last = total.saturating_sub(1);
-        let next = (base as i64 + delta as i64).clamp(0, last as i64) as usize;
-        self.lyrics_scroll = next;
-        self.lyrics_manual_until = Some(now + Duration::from_secs(3));
-        self.dirty = true;
-    }
-
     // ---- queue / paths ---------------------------------------------------
 
     /// Paths of every visible track row, in display order.
@@ -862,10 +874,6 @@ impl Model {
         }
     }
 
-    pub fn queue_entry(&self, index: usize) -> Option<&crate::daemon::QueueEntry> {
-        self.queue.items.get(index)
-    }
-
     // ---- current track ---------------------------------------------------
 
     pub fn current_path(&self) -> Option<String> {
@@ -891,9 +899,21 @@ impl Model {
     }
 
     pub fn cover_ref(&self) -> Option<CoverRef> {
-        self.current_library_track()
-            .map(|track| track.cover_ref.clone())
-            .filter(|cover| !cover.is_none())
+        if let Some(id) = self.online.current_remote {
+            if let Some(path) = self.online.cover_paths.get(&id) {
+                return Some(CoverRef::loose(path.clone()));
+            }
+        }
+        if let Some(track) = self.current_library_track() {
+            if !track.cover_ref.is_none() {
+                return Some(track.cover_ref.clone());
+            }
+        }
+        self.status
+            .as_ref()
+            .and_then(|status| status.track.as_ref())
+            .filter(|track| super::online::remote_song_id(&track.path).is_none())
+            .and_then(|_| None)
     }
 
     #[allow(dead_code)]
@@ -941,6 +961,43 @@ impl Model {
     }
 
     // ---- toasts / banner -------------------------------------------------
+
+    /// Whether the active slot's preset asks for a Kitty background image.
+    pub fn bg_preset_active(&self, stage: bool) -> bool {
+        let g = &self.cfg.graphics;
+        if stage {
+            !g.background_stage_image.is_empty()
+                || g.background_stage != crate::config::BackgroundStage::None
+        } else {
+            !g.background_normal_image.is_empty()
+                || g.background_normal != crate::config::BackgroundNormal::None
+        }
+    }
+
+    /// One-shot per-session hint when a non-Kitty / Blocks terminal silently
+    /// skips the configured background preset (M-7). Never repeats for the
+    /// same slot, and does nothing when the slot is `none` or Kitty is active.
+    pub fn maybe_notify_bg_skip(&mut self, stage: bool, now: Instant) -> bool {
+        if self.bg_supported || !self.bg_preset_active(stage) {
+            return false;
+        }
+        let notified = if stage {
+            &mut self.bg_skip_notified_stage
+        } else {
+            &mut self.bg_skip_notified_normal
+        };
+        if *notified {
+            return false;
+        }
+        *notified = true;
+        let message = tr_owned(
+            self.lang,
+            "当前终端不支持背景图 · 已跳过".to_string(),
+            "This terminal has no image backdrop · skipped".to_string(),
+        );
+        self.push_toast(NoticeKind::Info, message, now);
+        true
+    }
 
     pub fn push_toast(&mut self, kind: NoticeKind, message: impl Into<String>, now: Instant) {
         let message = message.into();
@@ -1002,71 +1059,6 @@ impl Model {
         }
     }
 
-    // ---- toggles ---------------------------------------------------------
-
-    /// Views that hide the lower queue panel and its collapsed bar entirely.
-    pub fn view_hides_queue(&self) -> bool {
-        matches!(self.view, BrowseView::Settings | BrowseView::Folders)
-    }
-
-    /// Queue panel is expanded and actually on screen.
-    pub fn queue_visible(&self) -> bool {
-        self.queue_expanded
-            && !self.left_collapsed
-            && !self.view_hides_queue()
-    }
-
-    pub fn toggle_left(&mut self) {
-        if self.left_collapsed {
-            self.left_collapsed = false;
-        } else {
-            self.left_collapsed = true;
-            // Keep at least one pane visible: collapsing the left pane when
-            // the stage was collapsed brings the stage back.
-            self.stage_collapsed = false;
-            if self.focus == Focus::Queue {
-                self.focus = Focus::List;
-            }
-        }
-        self.dirty = true;
-    }
-
-    pub fn toggle_stage(&mut self) {
-        if self.stage_collapsed {
-            self.stage_collapsed = false;
-        } else {
-            self.stage_collapsed = true;
-            if self.left_collapsed {
-                self.left_collapsed = false;
-            }
-        }
-        self.dirty = true;
-    }
-
-    /// Toggle the left queue panel; returns false when the current view hides
-    /// it. Expanding also restores a collapsed left pane.
-    pub fn toggle_queue(&mut self) -> bool {
-        if self.view_hides_queue() {
-            return false;
-        }
-        if self.left_collapsed {
-            self.left_collapsed = false;
-            self.queue_expanded = true;
-        } else {
-            self.queue_expanded = !self.queue_expanded;
-            if !self.queue_expanded && self.focus == Focus::Queue {
-                self.focus = Focus::List;
-            }
-        }
-        self.dirty = true;
-        true
-    }
-
-    /// Settings helpers kept out of actions.rs.
-    pub fn settings_return_view(&self) -> BrowseView {
-        self.settings.return_view
-    }
-
     pub fn cycle_sort(&mut self) {
         let next = match self.sort {
             None => Some(LibrarySort::Title),
@@ -1082,33 +1074,59 @@ impl Model {
     }
 
     pub fn set_view(&mut self, view: BrowseView) {
-        if self.view == BrowseView::Settings && view != BrowseView::Settings {
-            self.settings.edit = None;
-            self.settings.message = None;
-        }
-        if view == BrowseView::Settings && self.view != BrowseView::Settings {
-            self.settings.return_view = self.view;
-        }
         if self.view != view {
             self.view = view;
             self.drill.clear();
             self.sel = 0;
             self.offset = 0;
-            if view == BrowseView::Settings {
-                self.settings.sel = 0;
-                self.settings.scroll = 0;
-                self.query.clear();
-                self.filter_active = false;
-                self.searching = false;
-            }
-            if self.view_hides_queue() && self.focus == Focus::Queue {
-                self.focus = Focus::List;
-            }
+            self.home_playlists = false;
         }
         self.rebuild_rows();
     }
 
+    // ---- Cloud II layers -------------------------------------------------
+
+    /// The stage is the base room when it is the topmost full-window layer
+    /// (including a stage stacked over another full page such as online detail).
+    pub fn stage_is_base(&self) -> bool {
+        if self.overlays.first_full_page().is_none() {
+            return false;
+        }
+        self.overlays
+            .items()
+            .iter()
+            .rev()
+            .find(|overlay| overlay.kind() == OverlayKind::FullPage)
+            .map(|overlay| matches!(overlay, Overlay::Stage))
+            .unwrap_or(false)
+    }
+
+    /// Transport bar visibility matrix (design §3.4): home and right sheets
+    /// keep it; full-window pages and modals hand over to the playing bar.
+    pub fn transport_visible(&self) -> bool {
+        !self.overlays.has_full_page() && !self.overlays.has_modal()
+    }
+
+    /// 1-based layer number for headers (home is layer 1).
+    pub fn layer_number(&self) -> usize {
+        1 + self.overlays.len()
+    }
+
+    pub fn layer_total(&self) -> usize {
+        1 + self.overlays.len()
+    }
+
+    /// Open a full page or sheet, replacing a top layer of the same shape.
     pub fn open_overlay(&mut self, overlay: Overlay, now: Instant) {
+        self.overlays.push_layer(overlay);
+        self.anim.overlay_in = Some(now);
+        self.anim.overlay_out = None;
+        self.pulse_at = Some(now);
+        self.dirty = true;
+    }
+
+    /// Stack a layer on top without replacing same-shaped layers (confirms).
+    pub fn push_overlay(&mut self, overlay: Overlay, now: Instant) {
         self.overlays.push(overlay);
         self.anim.overlay_in = Some(now);
         self.anim.overlay_out = None;
@@ -1123,6 +1141,147 @@ impl Model {
             return true;
         }
         false
+    }
+
+    // ---- Cloud II home / stage state ------------------------------------
+
+    /// True when the current playback track is a remote (online://) track.
+    pub fn current_is_remote(&self) -> bool {
+        self.online.current_remote.is_some()
+    }
+
+    /// Cover wall shows albums / artists / folders when browsing at the root.
+    pub fn wall_mode(&self) -> bool {
+        self.source == Source::Local
+            && !self.home_playlists
+            && self.drill.is_empty()
+            && self.query.trim().is_empty()
+            && !matches!(self.view, BrowseView::All | BrowseView::Settings)
+    }
+
+    /// Number of selectable home items (playlists tab vs rows).
+    pub fn home_count(&self) -> usize {
+        if self.source == Source::Online {
+            self.online.home_row_count()
+        } else if self.home_playlists {
+            self.playlists.len()
+        } else {
+            self.rows.len()
+        }
+    }
+
+    pub fn home_sel(&self) -> usize {
+        if self.source == Source::Online {
+            self.online.home.sel
+        } else if self.home_playlists {
+            self.home_playlist_sel
+        } else {
+            self.sel
+        }
+    }
+
+    pub fn set_home_sel(&mut self, index: usize) {
+        let count = self.home_count();
+        let clamped = if count == 0 { 0 } else { index.min(count - 1) };
+        if self.source == Source::Online {
+            self.online.home.sel = clamped;
+            if clamped < self.online.home.offset {
+                self.online.home.offset = clamped;
+            }
+        } else if self.home_playlists {
+            self.home_playlist_sel = clamped;
+        } else {
+            self.sel = clamped;
+        }
+        self.dirty = true;
+    }
+
+    pub fn move_home_sel(&mut self, delta: i32) {
+        let count = self.home_count();
+        if count == 0 {
+            return;
+        }
+        let next = (self.home_sel() as i64 + delta as i64).clamp(0, count as i64 - 1);
+        self.set_home_sel(next as usize);
+    }
+
+    pub fn home_first(&mut self) {
+        self.set_home_sel(0);
+    }
+
+    pub fn home_last(&mut self) {
+        let count = self.home_count();
+        self.set_home_sel(count.saturating_sub(1));
+    }
+
+    /// Distinct albums in the current library (summary + cards).
+    pub fn album_count(&self) -> usize {
+        let mut seen: HashSet<&str> = HashSet::new();
+        for track in &self.library.tracks {
+            if !track.album.trim().is_empty() {
+                seen.insert(track.album.as_str());
+            }
+        }
+        seen.len()
+    }
+
+    pub fn next_queue_track(&self) -> Option<&crate::daemon::TrackInfo> {
+        let pos = self.queue.queue_pos?;
+        self.queue.items.get(pos + 1).map(|entry| &entry.track)
+    }
+
+    /// Local format badge from the track path extension (e.g. `FLAC`).
+    pub fn format_badge(&self) -> String {
+        if self.current_is_remote() {
+            return tr_owned(self.lang, "在线".to_string(), "Online".to_string());
+        }
+        let ext = self
+            .status
+            .as_ref()
+            .and_then(|status| status.track.as_ref())
+            .and_then(|track| std::path::Path::new(&track.path).extension())
+            .and_then(|ext| ext.to_str())
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        if ext.is_empty() {
+            tr_owned(self.lang, "本地".to_string(), "Local".to_string())
+        } else {
+            ext
+        }
+    }
+
+    /// Transport status chip: source · format / state.
+    pub fn transport_chip_text(&self) -> String {
+        let lang = self.lang;
+        if self.is_buffering() {
+            return tr_owned(lang, "◌ 缓冲中".to_string(), "◌ Buffering".to_string());
+        }
+        if let Some(status) = self.status.as_ref() {
+            if status.state == PlaybackState::Paused {
+                return tr_owned(lang, "已暂停".to_string(), "Paused".to_string());
+            }
+            if status.state == PlaybackState::Stopped {
+                return tr_owned(lang, "已停止".to_string(), "Stopped".to_string());
+            }
+        }
+        if self.status.as_ref().and_then(|s| s.track.as_ref()).is_none() {
+            return tr_owned(lang, "空闲".to_string(), "Idle".to_string());
+        }
+        if let Some(id) = self.online.current_remote {
+            return super::online::remote_transport_chip(lang, self, id);
+        }
+        let format = self.format_badge();
+        tr_owned(lang, format!("本地 · {format}"), format!("Local · {format}"))
+    }
+
+    pub fn cycle_lyric_mode(&mut self) {
+        self.lyric_mode = self.lyric_mode.next();
+        self.dirty = true;
+    }
+
+    pub fn toggle_source(&mut self) {
+        self.source = self.source.other();
+        self.dirty = true;
     }
 
     pub fn mark_dirty(&mut self) {

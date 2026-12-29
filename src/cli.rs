@@ -976,10 +976,13 @@ const ITEMS: &[Item] = &[
         group: 1,
         flags: "    --volume <0-100>",
         flags_cn: None,
-        cn: ("初始音量（默认 80）", "0-100 的整数；会话中调整写入会话快照，不回写配置。"),
+        cn: (
+            "初始音量（默认取配置 70）",
+            "0-100 的整数；未指定时使用 config.toml 的 playback.volume（默认 70）；会话中调整写入会话快照，不回写配置。",
+        ),
         en: (
-            "starting volume (default 80)",
-            "Integer from 0 to 100; runtime changes live in the session snapshot, not in config.toml.",
+            "starting volume (default: config playback.volume = 70)",
+            "Integer from 0 to 100; when omitted, playback.volume from config.toml is used (default 70). Runtime changes live in the session snapshot, not in config.toml.",
         ),
     },
     Item {
@@ -2626,6 +2629,15 @@ fn print_result(result: RpcResult, json: bool) {
                 }
             }
         }
+        // Online provider results are consumed by the TUI / RPC clients; the
+        // CLI has no online subcommands, so JSON output is the only fallback.
+        other => {
+            if json {
+                if let Ok(text) = serde_json::to_string_pretty(&other) {
+                    println!("{text}");
+                }
+            }
+        }
     }
 }
 
@@ -2933,7 +2945,18 @@ mod tests {
             assert!(!en_long.contains(removed), "slim help must not list {removed}: {en_long}");
             assert!(!cn_short.contains(removed), "short help must not list {removed}: {cn_short}");
             assert!(!en_short.contains(removed), "short help must not list {removed}: {en_short}");
-        }        assert!(cn_long.contains("▌退出码 EXIT CODES"));
+        }        // --volume help matches the effective default: config playback.volume
+        // (70), not a hard-coded 80.
+        assert!(
+            cn_long.contains("初始音量（默认取配置 70）"),
+            "{cn_long}"
+        );
+        assert!(
+            en_long.contains("starting volume (default: config playback.volume = 70)"),
+            "{en_long}"
+        );
+        assert!(!cn_long.contains("默认 80") && !en_long.contains("default 80"));
+        assert!(cn_long.contains("▌退出码 EXIT CODES"));
         assert!(en_long.contains("▌EXIT CODES"));
         assert!(en_long.contains("no running session"));
         assert!(en_long.len() > en_short.len());

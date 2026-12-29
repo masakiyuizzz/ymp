@@ -1,329 +1,330 @@
-//! Bottom band: transport with clickable buttons, progress (click/drag seek),
-//! ticks and compact key hints.
+//! Full-width transport bar (design §3.4).
+//!
+//! Pinned to `0..cols-1`; 4 rows at ≥68 columns (rule + 3 content rows), 3 rows
+//! below 68. Sheets keep it visible; full pages and modals hide it.
 
+use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::Frame;
 
-use crate::daemon::protocol::format_mm_ss;
+use super::{bold, clear_fill, fill, put_text, text};
+use super::super::clef_icon;
+use super::super::layout::Layout;
+use super::super::model::Model;
+use super::super::strings::{mode_label, tr};
+use super::super::spectrum::draw_mini_spectrum;
 use crate::theme::TokenId;
 
-use super::super::layout::Layout;
-use super::super::model::{ConnState, Focus, Model};
-use super::super::strings::{action_label, tr};
-use super::super::text;
-use super::{bold, put, DrawCtx, Row};
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TransportAction {
+pub enum TransportHit {
     Prev,
     PlayPause,
     Next,
+    Mode,
+    Volume,
+    Progress,
+    Cover,
 }
 
-fn transport_labels(model: &Model, layout: &Layout) -> [String; 3] {
-    let playing = model.is_playing();
-    if layout.cols >= 80 {
-        [
-            "[prev]".to_string(),
-            if playing { "[pause]".to_string() } else { "[play]".to_string() },
-            "[next]".to_string(),
-        ]
-    } else {
-        [
-            "[<<]".to_string(),
-            if playing { "[||]".to_string() } else { "[>]".to_string() },
-            "[>>]".to_string(),
-        ]
-    }
-}
-
-/// Clickable transport buttons, shaped exactly like `transport()` draws them.
-pub fn transport_buttons(model: &Model, layout: &Layout) -> Vec<(Rect, TransportAction)> {
-    let area = layout.transport;
-    if area.width == 0 {
-        return Vec::new();
-    }
-    let labels = transport_labels(model, layout);
-    let actions = [
-        TransportAction::Prev,
-        TransportAction::PlayPause,
-        TransportAction::Next,
+pub fn hits(model: &Model, layout: &Layout) -> Vec<(Rect, TransportHit)> {
+    let mut out = vec![
+        (layout.transport_prev, TransportHit::Prev),
+        (layout.transport_play, TransportHit::PlayPause),
+        (layout.transport_next, TransportHit::Next),
+        (layout.transport_progress, TransportHit::Progress),
+        (layout.transport_cover, TransportHit::Cover),
     ];
-    let mut out = Vec::new();
-    let mut x = area.x;
-    let end = area.x + area.width;
-    for (label, action) in labels.iter().zip(actions) {
-        let w = text::width(label) as u16;
-        if x + w > end {
-            break;
-        }
-        out.push((Rect::new(x, area.y, w, 1), action));
-        x += w + 1;
+    if layout.transport_mode.width > 0 {
+        out.push((layout.transport_mode, TransportHit::Mode));
+        out.push((layout.transport_volume, TransportHit::Volume));
     }
+    out.retain(|(rect, _)| rect.width > 0 && rect.height > 0);
+    let _ = model;
     out
 }
 
-fn transport(frame: &mut Frame, model: &Model, ctx: &DrawCtx) {
-    let area = ctx.layout.transport;
-    if area.width == 0 {
-        return;
-    }
-    let pal = &model.palette;
-    let width = area.width as usize;
-    let status = model.status.as_ref();
-    let labels = transport_labels(model, ctx.layout);
-
-    for (label, (rect, action)) in labels.iter().zip(transport_buttons(model, ctx.layout)) {
-        let style = match action {
-            TransportAction::PlayPause => bold(pal.fg(TokenId::AccentPrimary)),
-            _ => pal.fg(TokenId::TextSecondary),
-        };
-        let row = Row::new()
-            .text(label, style, rect.width as usize)
-            .finish(rect.width as usize);
-        put(frame, rect, row);
-    }
-    let buttons = transport_buttons(model, ctx.layout);
-    let used_right = buttons
-        .last()
-        .map(|(rect, _)| rect.x + rect.width)
-        .unwrap_or(area.x);
-    let text_x = (used_right + 2).min(area.x + area.width);
-
-    let (title, subtitle) = match status.and_then(|s| s.track.as_ref()) {
-        Some(track) => (
-            track.title.clone(),
-            format!("{} \u{00b7} {}", track.artist, track.album),
-        ),
-        None => (
-            tr(model.lang, "— 未在播放 —", "- nothing playing -").to_string(),
-            tr(model.lang, "[space] 播放选中项", "[space] play the selection").to_string(),
-        ),
-    };
-    let position = format_mm_ss(model.position_ms() / 1000 * 1000);
-    let duration = if model.duration_ms() == 0 {
-        "--:--".to_string()
-    } else {
-        format_mm_ss(model.duration_ms())
-    };
-    let mut right = format!("{position} / {duration}");
-    if let Some(status) = status {
-        if let Some(pos) = status.queue_pos {
-            if width >= 70 {
-                right.push_str(&format!("   Q {}/{}", pos, status.queue_len));
-            }
-        }
-    }
-    let right_width = text::width(&right);
-    let right_x = area.x + area.width.saturating_sub(right_width as u16);
-    if right_x <= text_x {
-        // Ultra narrow: skip the title, keep the time.
-        let row = Row::new().text(&right, pal.fg(TokenId::TextSecondary), right_width);
-        put(
-            frame,
-            Rect::new(right_x, area.y, right_width as u16, 1),
-            row.finish(right_width),
-        );
-        return;
-    }
-    let text_budget = (right_x - text_x).saturating_sub(1) as usize;
-    let mut row = Row::new().text_fit(&title, bold(pal.fg(TokenId::TextPrimary)), text_budget);
-    if row.used() + 3 + text::width(&subtitle) <= text_budget {
-        row = row
-            .spaces(1)
-            .text_fit("\u{2014}", pal.fg(TokenId::TextMuted), text_budget)
-            .spaces(1)
-            .text_fit(&subtitle, pal.fg(TokenId::TextSecondary), text_budget);
-    }
-    let line = row.finish(text_budget);
-    put(
-        frame,
-        Rect::new(text_x, area.y, text_budget as u16, 1),
-        line,
-    );
-    let right_row = Row::new().text(&right, pal.fg(TokenId::TextSecondary), right_width);
-    put(
-        frame,
-        Rect::new(right_x, area.y, right_width as u16, 1),
-        right_row.finish(right_width),
-    );
+/// Deterministic half-block placeholder artwork inside a rect (Blocks tier).
+/// Now the embedded alto-clef icon (4×2 mini cover included); the seed is kept
+/// for API stability.
+pub fn draw_placeholder_art(buf: &mut Buffer, rect: Rect, model: &Model, _seed: u64) {
+    clef_icon::draw_clef_icon(buf, rect, model, false);
 }
 
-fn progress(frame: &mut Frame, model: &Model, ctx: &DrawCtx) {
-    let Some(area) = ctx.layout.progress else {
+/// Split the transport volume widget rect into its label field and its visible
+/// slider bar. The label field is pinned to 4 columns (`100%` / `静音` / `MUTE`)
+/// and the bar fills the remaining columns after a one-column gap; any non-empty
+/// rect keeps at least one column for the bar.
+fn volume_parts(rect: Rect) -> Option<(Rect, Rect)> {
+    if rect.width == 0 || rect.height == 0 {
+        return None;
+    }
+    let label_w = 4.min(rect.width.saturating_sub(1));
+    let (label_w, bar_x, bar_w) = if rect.width >= label_w + 2 {
+        (label_w, rect.x + label_w + 1, rect.width - label_w - 1)
+    } else {
+        (label_w, rect.x + label_w, rect.width.saturating_sub(label_w).max(1))
+    };
+    Some((
+        Rect::new(rect.x, rect.y, label_w, 1),
+        Rect::new(bar_x, rect.y, bar_w, 1),
+    ))
+}
+
+/// Visible mini slider rect of the transport volume widget. The drawn bar and
+/// the pointer-to-volume mapping in `app.rs` both use this rect, so the mouse
+/// always lands on the slider the user sees. `None` for a zero-size rect.
+pub fn volume_bar_rect(rect: Rect) -> Option<Rect> {
+    volume_parts(rect).map(|(_, bar)| bar)
+}
+
+/// Column of the slider head for `volume` (0..=100) on a bar `width` columns
+/// wide: the same mapping as the progress bar (round to the nearest column).
+fn volume_head(volume: u8, width: u16) -> usize {
+    let w = width as usize;
+    if w == 0 {
+        return 0;
+    }
+    let ratio = (volume.min(100) as f32 / 100.0).clamp(0.0, 1.0);
+    ((ratio * (w - 1) as f32).round() as usize).min(w - 1)
+}
+
+/// Draw the compact volume readout: a 4-column right-aligned label
+/// (`70%` / `100%` / `静音` / `MUTE`) followed by a visible mini slider built from
+/// the progress-bar tokens (filled `━`, head `●`, track `─`).
+///
+/// Shared by the transport bar (`layout.transport_volume`) and the stage
+/// page's left info block; `footer::volume_bar_rect(rect)` always yields the
+/// visible slider bar inside `rect` for pointer mapping.
+pub(crate) fn draw_volume_widget(buf: &mut Buffer, model: &Model, rect: Rect, volume: u8, label: &str) {
+    let pal = &model.palette;
+    let Some((label_rect, bar)) = volume_parts(rect) else {
         return;
     };
-    if area.width == 0 {
+    if label_rect.width > 0 {
+        let shown = text::truncate(label, label_rect.width as usize);
+        let pad = (label_rect.width as usize).saturating_sub(text::width(&shown));
+        if pad < label_rect.width as usize {
+            put_text(
+                buf,
+                label_rect.x + pad as u16,
+                label_rect.y,
+                label_rect.width.saturating_sub(pad as u16),
+                &shown,
+                pal.fg(TokenId::TextSecondary),
+            );
+        }
+    }
+    let head = volume_head(volume, bar.width);
+    let visible = bar.intersection(*buf.area());
+    for x in visible.left()..visible.right() {
+        let i = (x - bar.x) as usize;
+        let cell = &mut buf[(x, bar.y)];
+        if i < head {
+            cell.set_symbol("━");
+            cell.set_style(pal.fg(TokenId::ProgressPlayed));
+        } else if i == head {
+            cell.set_symbol("●");
+            cell.set_style(pal.fg(TokenId::ProgressHead));
+        } else {
+            cell.set_symbol("─");
+            cell.set_style(pal.fg(TokenId::ProgressTrack));
+        }
+    }
+}
+
+/// Progress bar rendered into `rect` (one row).
+pub fn draw_progress(buf: &mut Buffer, model: &Model, rect: Rect, position_ms: u64, duration_ms: u64) {
+    if rect.width == 0 || rect.height == 0 {
         return;
     }
     let pal = &model.palette;
-    let glyphs = &model.glyphs;
-    let width = area.width as usize;
-    let duration = model.duration_ms();
-    let position = model.position_ms().min(duration.max(1));
-    let mut row = Row::new();
+    let style = model.cfg.ui.progress_style;
+    let ratio = if duration_ms == 0 {
+        0.0
+    } else {
+        (position_ms as f32 / duration_ms as f32).clamp(0.0, 1.0)
+    };
+    let w = rect.width as usize;
+    let head = ((ratio * (w.saturating_sub(1)) as f32).round() as usize).min(w.saturating_sub(1));
+    let played_glyph = match style {
+        crate::config::ProgressStyle::Scale => "━",
+        crate::config::ProgressStyle::Bar => "█",
+        crate::config::ProgressStyle::Minimal => "─",
+    };
+    let track_glyph = "─";
+    for i in 0..w {
+        let x = rect.x + i as u16;
+        let cell = &mut buf[(x, rect.y)];
+        if i < head {
+            cell.set_symbol(played_glyph);
+            cell.set_style(pal.fg(TokenId::ProgressPlayed));
+        } else if i == head {
+            cell.set_symbol(if style == crate::config::ProgressStyle::Minimal { "●" } else { "●" });
+            cell.set_style(pal.fg(TokenId::ProgressHead));
+        } else {
+            cell.set_symbol(track_glyph);
+            cell.set_style(pal.fg(TokenId::ProgressTrack));
+        }
+    }
+}
 
-    if duration == 0 {
-        let line = Row::new()
-            .text(
-                &glyphs.progress_buffered().repeat(width),
-                pal.fg(TokenId::ProgressTrack),
-                width,
-            )
-            .finish(width);
-        put(frame, area, line);
+fn context_hints(model: &Model) -> Vec<(String, &'static str)> {
+    let lang = model.lang;
+    let key = |action: &str, fallback: &str| {
+        model
+            .keymap
+            .primary_key(action)
+            .map(super::super::input::pretty_key)
+            .unwrap_or_else(|| fallback.to_string())
+    };
+    vec![
+        (key("stage", "Ctrl+F"), tr(lang, "舞台", "Stage")),
+        (key("search", "/"), tr(lang, "搜索", "Search")),
+        (key("queue_view", "v"), tr(lang, "队列", "Queue")),
+        (key("cycle_view", "s"), tr(lang, "设置", "Settings")),
+        (key("help", "?"), tr(lang, "帮助", "Help")),
+        (key("command_palette", "Ctrl+K"), tr(lang, "命令", "Commands")),
+    ]
+}
+
+pub fn draw(buf: &mut Buffer, model: &Model, ctx: &super::DrawCtx) {
+    let layout = ctx.layout;
+    let pal = &model.palette;
+    let rect = layout.transport;
+    if rect.width == 0 || rect.height == 0 {
         return;
     }
+    let bg = pal.pair(TokenId::TextSecondary, TokenId::BgElevated);
+    clear_fill(buf, rect, bg);
+    // Top rule across the full width.
+    super::rule(buf, Rect::new(0, rect.y, rect.width, 1), pal.fg(TokenId::BorderSubtle), "─");
+    let lang = model.lang;
+    let cy = layout.transport_content_y;
+    let wide = layout.cols >= 68;
 
-    let head_col = ((position as u128 * width as u128) / duration as u128) as usize;
-    let head_col = head_col.min(width.saturating_sub(1));
-    let track_glyph = if model.is_buffering() {
-        glyphs.progress_buffered()
-    } else {
-        glyphs.progress_track()
+    // 1) Mini cover (4x2) with placeholder half-block art.
+    let cover = layout.transport_cover;
+    let seed = model
+        .status
+        .as_ref()
+        .and_then(|s| s.track.as_ref())
+        .map(|t| t.path.bytes().fold(7u64, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u64)))
+        .unwrap_or(0);
+    draw_placeholder_art(buf, cover, model, seed);
+
+    // 2) Row 1: title + state, time, mini spectrum.
+    let track = model.status.as_ref().and_then(|s| s.track.as_ref());
+    let (title, sub) = match track {
+        Some(track) => (
+            track.title.clone(),
+            if model.is_playing() {
+                tr(lang, "正在播放", "Now playing").to_string()
+            } else if model.is_buffering() {
+                tr(lang, "缓冲中", "Buffering").to_string()
+            } else if model.status.as_ref().map(|s| s.state == crate::daemon::PlaybackState::Paused).unwrap_or(false) {
+                tr(lang, "已暂停", "Paused").to_string()
+            } else {
+                tr(lang, "待播", "Ready").to_string()
+            },
+        ),
+        None => (
+            tr(lang, "未在播放", "Nothing playing").to_string(),
+            tr(lang, "按 Space 开始", "Press Space to start").to_string(),
+        ),
     };
-    if head_col > 0 {
-        row = row.text(
-            &glyphs.progress_played().repeat(head_col),
-            pal.fg(TokenId::ProgressPlayed),
-            head_col,
-        );
+    let title_x = cover.x + cover.width + 1;
+    let spec = layout.transport_spec;
+    let time_text = format!(
+        "{} / {}",
+        super::fmt_time_config(model.position_ms(), model.cfg.ui.time_format),
+        super::fmt_time_config(model.duration_ms(), model.cfg.ui.time_format)
+    );
+    let time_w = text::width(&time_text) as u16;
+    let time_x = spec.x.saturating_sub(2 + time_w);
+    let title_max = time_x.saturating_sub(title_x + 1);
+    let title_style = bold(pal.fg(TokenId::TextPrimary));
+    let used = put_text(buf, title_x, cy, title_max, &title, title_style);
+    if title_max > used + 2 {
+        let sub_style = pal.fg(TokenId::TextMuted);
+        let _ = put_text(buf, title_x + used + 1, cy, title_max - used - 1, &sub, sub_style);
     }
-    let head_glyph = if model.is_playing() {
-        glyphs.progress_head()
-    } else {
-        glyphs.progress_head_paused()
-    };
-    let head_style = if model.is_playing() {
-        pal.fg(TokenId::ProgressHead)
+    if time_w > 0 && time_x > title_x {
+        put_text(buf, time_x, cy, time_w, &time_text, pal.fg(TokenId::TextSecondary));
+    }
+    // Mini spectrum (W3 API); quiet spectrum still draws the lowest bar.
+    let colors = [
+        pal.color(TokenId::SpectrumLow).unwrap_or(ratatui::style::Color::Green),
+        pal.color(TokenId::SpectrumMid).unwrap_or(ratatui::style::Color::Cyan),
+        pal.color(TokenId::SpectrumHigh).unwrap_or(ratatui::style::Color::Yellow),
+    ];
+    if model.show_spectrum {
+        draw_mini_spectrum(buf, spec, &model.spectrum.bands, colors);
+    }
+
+    // 3) Row 2: controls, mode, volume, progress, chip.
+    let playing = model.is_playing();
+    let ctrl_style = pal.fg(TokenId::TextPrimary);
+    let play_style = bold(pal.fg(if playing { TokenId::AccentPrimary } else { TokenId::TextPrimary }));
+    put_text(buf, layout.transport_prev.x, layout.transport_prev.y, 3, "⏮", ctrl_style);
+    put_text(buf, layout.transport_play.x, layout.transport_play.y, 3, if playing { "⏸" } else { "▶" }, play_style);
+    put_text(buf, layout.transport_next.x, layout.transport_next.y, 3, "⏭", ctrl_style);
+    if wide {
+        let (order, repeat) = model
+            .status
+            .as_ref()
+            .map(|s| (s.order, s.repeat))
+            .unwrap_or((crate::core::PlaybackOrder::Seq, crate::core::Repeat::Off));
+        put_text(buf, layout.transport_mode.x, layout.transport_mode.y, layout.transport_mode.width, mode_label(lang, order, repeat), pal.fg(TokenId::TextSecondary));
+        // While dragging the volume readout previews the drag value (0..=100,
+        // 5% steps); muting still shows the muted label unless dragging.
+        let volume = model.drag_volume.unwrap_or_else(|| {
+            model
+                .status
+                .as_ref()
+                .map(|s| s.volume)
+                .unwrap_or(model.cfg.playback.volume)
+        });
+        let muted = model.drag_volume.is_none()
+            && model.status.as_ref().map(|s| s.muted).unwrap_or(false);
+        let label = if muted {
+            tr(lang, "静音", "MUTE").to_string()
+        } else {
+            format!("{volume}%")
+        };
+        draw_volume_widget(buf, model, layout.transport_volume, volume, &label);
+    }
+    draw_progress(buf, model, layout.transport_progress, model.position_ms(), model.duration_ms());
+    let chip = model.transport_chip_text();
+    let chip_style = if model.is_buffering() {
+        pal.fg(TokenId::StateWarning)
     } else {
         pal.fg(TokenId::TextMuted)
     };
-    row = row.text(head_glyph, head_style, 1);
-    let rest = width.saturating_sub(head_col + 1);
-    if rest > 0 {
-        row = row.text(
-            &track_glyph.repeat(rest),
-            pal.fg(TokenId::ProgressTrack),
-            rest,
-        );
-    }
-    put(frame, area, row.finish(width));
+    super::put_right(buf, layout.transport_chip.x + layout.transport_chip.width, layout.transport_chip.y, layout.transport_chip.width, &chip, chip_style);
 
-    if let Some(drag) = model.drag_seek {
-        let preview = format!("-> {}", format_mm_ss(drag / 1000 * 1000));
-        let preview_width = text::width(&preview).min(width);
-        let row = Row::new().text(&preview, pal.fg(TokenId::AccentPrimary), preview_width);
-        put(
-            frame,
-            Rect::new(area.x + area.width - preview_width as u16, area.y, preview_width as u16, 1),
-            row.finish(preview_width),
-        );
-    }
-}
-
-fn ticks(frame: &mut Frame, model: &Model, ctx: &DrawCtx) {
-    let Some(area) = ctx.layout.ticks else {
-        return;
-    };
-    let width = area.width as usize;
-    let mut line = String::new();
-    for column in 0..width {
-        if column % 5 == 0 {
-            line.push_str(model.glyphs.tick());
-        } else {
-            line.push(' ');
+    // 4) Row 3: one line of context hints.
+    if wide {
+        let y = cy + 2;
+        if model.cfg.ui.show_help_hints {
+            let mut x = 1u16;
+            let end = layout.cols.saturating_sub(1);
+            let items = context_hints(model);
+            let last = items.len().saturating_sub(1);
+            for (index, (key, label)) in items.into_iter().enumerate() {
+                let piece = format!("{key} {label}");
+                let w = text::width(&piece) as u16;
+                if x + w > end {
+                    break;
+                }
+                let kw = put_text(buf, x, y, w, &key, pal.fg(TokenId::HintKey));
+                put_text(buf, x + kw, y, w.saturating_sub(kw), " ", pal.fg(TokenId::HintLabel));
+                put_text(buf, x + kw + 1, y, w.saturating_sub(kw + 1), label, pal.fg(TokenId::HintLabel));
+                x += w;
+                if index < last && x + 3 <= end {
+                    put_text(buf, x, y, 3, " · ", pal.fg(TokenId::TextMuted));
+                    x += 3;
+                }
+            }
         }
     }
-    let row = Row::new().text(&line, model.palette.fg(TokenId::ProgressTick), width);
-    put(frame, area, row.finish(width));
-}
-
-fn hint_items(model: &Model) -> Vec<(&'static str, &'static str)> {
-    let mut items: Vec<(&'static str, &'static str)> = Vec::new();
-    if !model.overlays.is_empty() {
-        return items;
-    }
-    if model.searching {
-        items.push(("play_selected", ""));
-        items.push(("back", ""));
-        items.push(("next", ""));
-        items.push(("prev", ""));
-        return items;
-    }
-    match model.focus {
-        Focus::List => {
-            items.push(("play_pause", ""));
-            items.push(("help", ""));
-            items.push(("search", ""));
-            items.push(("queue_view", ""));
-            items.push(("cycle_view", ""));
-            items.push(("toggle_lyrics", ""));
-            items.push(("seek_forward", ""));
-        }
-        Focus::Stage => {
-            items.push(("toggle_lyrics", ""));
-            items.push(("toggle_cover", ""));
-            items.push(("toggle_spectrum", ""));
-            items.push(("stage_cycle", ""));
-            items.push(("focus_cycle", ""));
-            items.push(("help", ""));
-        }
-        Focus::Queue => {
-            items.push(("play_selected", ""));
-            items.push(("queue_move_up", ""));
-            items.push(("remove_from_queue", ""));
-            items.push(("clear_queue", ""));
-            items.push(("focus_cycle", ""));
-            items.push(("help", ""));
-        }
-    }
-    items
-}
-
-fn hints(frame: &mut Frame, model: &Model, ctx: &DrawCtx) {
-    let Some(area) = ctx.layout.hints else {
-        return;
-    };
-    let pal = &model.palette;
-    let width = area.width as usize;
-    let mut row = Row::new();
-    let limit = ctx.layout.width_tier.hint_items();
-    for (index, (action, _)) in hint_items(model).into_iter().enumerate() {
-        if index >= limit {
-            break;
-        }
-        let key = model.keymap.primary_key(action).unwrap_or("-");
-        let label = action_label(model.lang, action).unwrap_or(action);
-        let key_text = format!("[{key}]");
-        let item_width = text::width(&key_text) + 1 + text::width(label) + 2;
-        if row.used() + item_width > width {
-            break;
-        }
-        row = row
-            .text(&key_text, pal.fg(TokenId::HintKey), width)
-            .spaces(1)
-            .text(label, pal.fg(TokenId::HintLabel), width)
-            .spaces(2);
-    }
-    if model.anim.detach_flash_on(ctx.now) {
-        let flash = tr(model.lang, "♪ 信号仍在发射", "signal still on air");
-        let row = Row::new().text(flash, pal.fg(TokenId::AccentPrimary), width);
-        put(frame, area, row.finish(width));
-        return;
-    }
-    if matches!(model.conn, ConnState::Reconnecting { .. }) {
-        let message = tr(model.lang, "正在重连会话 …", "reconnecting to the session ...");
-        let row = Row::new().text(message, pal.fg(TokenId::StateWarning), width);
-        put(frame, area, row.finish(width));
-        return;
-    }
-    put(frame, area, row.finish(width));
-}
-
-pub fn draw(frame: &mut Frame, model: &Model, ctx: &DrawCtx) {
-    transport(frame, model, ctx);
-    progress(frame, model, ctx);
-    ticks(frame, model, ctx);
-    hints(frame, model, ctx);
+    let _ = fill;
 }

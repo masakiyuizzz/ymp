@@ -24,6 +24,7 @@ use cpal::{FromSample, SizedSample};
 use crate::audio::dsp::{
     clamp_sample, smoothing_alpha, GainSmoother, PAUSE_FADE_TAU_MS, RG_RAMP_MS, VOLUME_SMOOTH_MS,
 };
+use crate::audio::eq::Equalizer;
 
 /// Pause envelope below this level counts as silence (position stops moving).
 const PAUSE_SILENCE_EPS: f32 = 0.01;
@@ -70,6 +71,11 @@ pub struct RenderCore {
     vol: GainSmoother,
     pause: GainSmoother,
     rg: GainSmoother,
+    /// 10-band graphic EQ (post-ReplayGain, pre-volume/pause smoother).
+    eq: Equalizer,
+    /// Last `Shared::eq_version` this core configured its equalizer from;
+    /// `u64::MAX` forces a load from `Shared` on the first buffer.
+    eq_version: u64,
     rg_initialized: bool,
     rg_seg: u64,
     flush_ack: u64,
@@ -125,6 +131,8 @@ impl RenderCore {
             vol,
             pause,
             rg,
+            eq: Equalizer::new(),
+            eq_version: u64::MAX,
             rg_initialized: false,
             rg_seg: u64::MAX,
             flush_ack,
@@ -174,6 +182,7 @@ impl RenderCore {
         self.render_origin = None;
         self.rg_initialized = false;
         self.rg_seg = u64::MAX;
+        self.eq.reset_state();
         self.flush_ack = req;
         self.shared.flush_ack.store(req, Ordering::Release);
         self.shared.segments_retired.store(0, Ordering::Relaxed);
@@ -315,6 +324,17 @@ impl RenderCore {
             return;
         }
 
+        // 1b. Equalizer configuration: one acquire load per buffer. Only when
+        // the engine published a new `eq_version` (or on the very first
+        // buffer of this core) are the atomics read and the coefficients
+        // recomputed for this stream's sample rate.
+        let eq_version = self.shared.eq_version.load(Ordering::Acquire);
+        if eq_version != self.eq_version {
+            let settings = self.shared.load_equalizer();
+            self.eq.configure(&settings, self.rate);
+            self.eq_version = eq_version;
+        }
+
         // 2. Volume target and pause state (snapshot once per buffer).
         let vol_target = f32::from_bits(self.shared.volume_target_bits.load(Ordering::Relaxed));
         self.vol.set_target(vol_target);
@@ -359,8 +379,13 @@ impl RenderCore {
             let pg = self.pause.next();
             let rg = self.rg.next();
             let g = vg * pg;
-            let sl = clamp_sample(l * rg * g);
-            let sr = clamp_sample(r * rg * g);
+            // Signal order: ReplayGain gain → equalizer → volume & pause
+            // smoother → hard clamp → sample conversion. When the equalizer is
+            // bypassed (default), `process_stereo` returns its inputs bit for
+            // bit, so `(l * rg) * g` matches the pre-EQ path exactly.
+            let (el, er) = self.eq.process_stereo(l * rg, r * rg);
+            let sl = clamp_sample(el * g);
+            let sr = clamp_sample(er * g);
             self.tap.push((sl + sr) * 0.5);
 
             let base = out_frame * channels;
@@ -535,8 +560,10 @@ impl RenderCore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::eq::{biquad_coeffs, EQ_Q};
     use crate::audio::ring::{tap_ring, RingFactory};
     use crate::audio::shared::MARKER_CAP;
+    use crate::config::{EqualizerPreset, EqualizerSettings};
 
     struct Harness {
         core: RenderCore,
@@ -549,15 +576,22 @@ mod tests {
 
     impl Harness {
         fn new(rate: u32, volume: u8) -> Self {
-            let pcm_f = RingFactory::<[f32; 2]>::new(4096);
-            let marker_f = RingFactory::<Marker>::new(MARKER_CAP);
-            let ev_f = RingFactory::<CbEvent>::new(64);
             let shared = Shared::new();
             shared.paused.store(false, Ordering::Relaxed);
             shared.volume.store(volume, Ordering::Relaxed);
             shared
                 .volume_target_bits
                 .store(1.0f32.to_bits(), Ordering::Relaxed);
+            Self::with_shared(rate, shared)
+        }
+
+        /// Build a fresh callback core around an existing `Shared` (simulates
+        /// an output-stream rebuild at a new sample rate while keeping the
+        /// published equalizer configuration).
+        fn with_shared(rate: u32, shared: Arc<Shared>) -> Self {
+            let pcm_f = RingFactory::<[f32; 2]>::new(4096);
+            let marker_f = RingFactory::<Marker>::new(MARKER_CAP);
+            let ev_f = RingFactory::<CbEvent>::new(64);
             let (tap_w, tap_r) = tap_ring(64);
             let core = RenderCore::new(
                 pcm_f.consumer(),
@@ -883,6 +917,185 @@ mod tests {
         assert!((tap[1] - 0.5).abs() < 1e-6);
         assert!((tap[2] + 1.0).abs() < 1e-6);
         assert!((tap[3] - 0.5).abs() < 1e-6);
+    }
+
+    /// Feed a 1 kHz sine through the harness in ring-sized chunks and return
+    /// `(measured_gain_db, bit_exact)`. `bit_exact` is true only if every
+    /// measured output frame equals its input frame bit-for-bit.
+    fn drive_eq_sine(
+        h: &mut Harness,
+        freq: f64,
+        amp: f32,
+        total_frames: usize,
+        skip_frames: usize,
+    ) -> (f32, bool) {
+        let rate = h.core.rate() as f64;
+        let chunk = 2048usize;
+        h.start(1, 1, 1, 0, h.core.rate(), total_frames as u64, 1.0);
+        let mut consumed = 0usize;
+        let mut in_sq = 0.0f64;
+        let mut out_sq = 0.0f64;
+        let mut all_exact = true;
+        while consumed < total_frames {
+            let n = chunk.min(total_frames - consumed);
+            let mut frames = Vec::with_capacity(n);
+            for i in 0..n {
+                let t = (consumed + i) as f64 / rate;
+                let x = (2.0 * std::f64::consts::PI * freq * t).sin() as f32 * amp;
+                frames.push([x, x]);
+            }
+            h.push_frames(&frames);
+            let out = h.fill_f32(n, 0);
+            for (i, f) in frames.iter().enumerate() {
+                let idx = consumed + i;
+                let ol = out[2 * i];
+                let or = out[2 * i + 1];
+                assert!(ol.is_finite() && or.is_finite(), "non-finite output at frame {idx}");
+                if idx >= skip_frames {
+                    in_sq += f64::from(f[0]) * f64::from(f[0]);
+                    out_sq += f64::from(ol) * f64::from(ol);
+                    if ol.to_bits() != f[0].to_bits() || or.to_bits() != f[1].to_bits() {
+                        all_exact = false;
+                    }
+                }
+            }
+            consumed += n;
+        }
+        assert!(in_sq > 0.0);
+        let gain_db = 10.0 * (out_sq / in_sq).log10();
+        (gain_db as f32, all_exact)
+    }
+
+    #[test]
+    fn equalizer_live_update_via_shared_changes_output_and_restores_bit_exact_bypass() {
+        let mut h = Harness::new(48_000, 100);
+
+        // Default Shared (eq disabled, version 0): the first fill configures
+        // the equalizer as bypass, bit-identical to the pre-EQ path.
+        let (gain_bypass, exact) = drive_eq_sine(&mut h, 1_000.0, 0.2, 12_288, 2_048);
+        assert!(exact, "default equalizer must be a bit-exact bypass");
+        assert!(gain_bypass.abs() < 1e-6, "default bypass gain {gain_bypass} dB");
+
+        // Publish enabled +6 dB at 1 kHz (band index 5) through Shared; the
+        // same RenderCore picks it up on the next buffer without any rebuild.
+        let mut bands = [0.0f32; 10];
+        bands[5] = 6.0;
+        let on = EqualizerSettings {
+            enabled: true,
+            preset: EqualizerPreset::Custom,
+            preamp_db: 0.0,
+            bands_db: bands,
+        };
+        h.shared.publish_equalizer(&on);
+        let (gain_on, _) = drive_eq_sine(&mut h, 1_000.0, 0.2, 19_456, 4_096);
+        assert!((gain_on - 6.0).abs() < 0.5, "+6 dB band measured {gain_on} dB");
+
+        // A second publish with preamp +6 dB and flat bands also takes effect.
+        let preamp_only = EqualizerSettings {
+            enabled: true,
+            preset: EqualizerPreset::Flat,
+            preamp_db: 6.0,
+            bands_db: [0.0; 10],
+        };
+        h.shared.publish_equalizer(&preamp_only);
+        let (gain_preamp, _) = drive_eq_sine(&mut h, 1_000.0, 0.2, 19_456, 4_096);
+        assert!((gain_preamp - 6.0).abs() < 0.3, "preamp +6 dB measured {gain_preamp} dB");
+
+        // Disabling restores bit-exact bypass immediately (state is reset).
+        h.shared.publish_equalizer(&EqualizerSettings::default());
+        let (gain_off, exact_off) = drive_eq_sine(&mut h, 1_000.0, 0.2, 12_288, 2_048);
+        assert!(exact_off, "disabled equalizer must restore bit-exact bypass");
+        assert!(gain_off.abs() < 1e-6, "disabled gain {gain_off} dB");
+    }
+
+    #[test]
+    fn new_render_core_adopts_shared_equalizer_at_any_sample_rate() {
+        let shared = Shared::new();
+        shared.paused.store(false, Ordering::Relaxed);
+        shared.volume.store(100, Ordering::Relaxed);
+        shared
+            .volume_target_bits
+            .store(1.0f32.to_bits(), Ordering::Relaxed);
+        let mut bands = [0.0f32; 10];
+        bands[5] = 6.0; // 1 kHz
+        let settings = EqualizerSettings {
+            enabled: true,
+            preset: EqualizerPreset::Custom,
+            preamp_db: 0.0,
+            bands_db: bands,
+        };
+        shared.publish_equalizer(&settings);
+
+        for &rate in &[44_100u32, 48_000, 96_000] {
+            // A fresh RenderCore (as created by an output-stream rebuild for a
+            // new sample rate) loads the published EQ on its first buffer and
+            // computes coefficients for its own rate.
+            let mut h = Harness::with_shared(rate, shared.clone());
+            let total = (rate as usize) * 3 / 4;
+            let skip = (rate as usize) / 5;
+            let (gain, _) = drive_eq_sine(&mut h, 1_000.0, 0.2, total, skip);
+            assert!(
+                (gain - 6.0).abs() < 0.5,
+                "{rate} Hz new RenderCore measured {gain} dB"
+            );
+        }
+
+        // A fresh core with no published EQ (disabled) stays bypassed.
+        let idle = Shared::new();
+        idle.paused.store(false, Ordering::Relaxed);
+        idle.volume.store(100, Ordering::Relaxed);
+        idle.volume_target_bits.store(1.0f32.to_bits(), Ordering::Relaxed);
+        let mut h = Harness::with_shared(48_000, idle);
+        let (gain, exact) = drive_eq_sine(&mut h, 1_000.0, 0.2, 12_288, 2_048);
+        assert!(exact);
+        assert!(gain.abs() < 1e-6, "idle core gain {gain} dB");
+    }
+
+    #[test]
+    fn flush_epoch_resets_equalizer_filter_state() {
+        let mut h = Harness::new(48_000, 100);
+        let mut bands = [0.0f32; 10];
+        bands[0] = 12.0; // 31 Hz, large gain → long filter memory
+        let settings = EqualizerSettings {
+            enabled: true,
+            preset: EqualizerPreset::Custom,
+            preamp_db: 0.0,
+            bands_db: bands,
+        };
+        h.shared.publish_equalizer(&settings);
+
+        // Drive DC through the 31 Hz peaking filter so its state is non-zero.
+        h.start(1, 1, 1, 0, 48_000, 2_000, 1.0);
+        let dc: Vec<[f32; 2]> = vec![[0.5, 0.5]; 400];
+        h.push_frames(&dc);
+        let out = h.fill_f32(400, 0);
+        assert!(out.iter().all(|s| s.is_finite()));
+        assert!(
+            (out[out.len() - 2] - 0.5).abs() > 1e-4,
+            "31 Hz +12 dB filter should alter the DC transient: {}",
+            out[out.len() - 2]
+        );
+
+        // Flush (seek / track change): next fill acknowledges, drains stale
+        // frames and resets EQ filter history.
+        let seq = h.shared.request_flush();
+        let _ = h.fill_f32(50, 0);
+        assert_eq!(h.shared.flush_acked(), seq);
+
+        // New epoch starting from rest: the first output sample is exactly
+        // `b0 * x` because z1 == z2 == 0 after the reset.
+        h.start(2, 2, 2, 0, 48_000, 100, 1.0);
+        let new_dc: Vec<[f32; 2]> = vec![[0.5, 0.5]; 100];
+        h.push_frames(&new_dc);
+        let out = h.fill_f32(100, 0);
+        let b0 = biquad_coeffs(48_000.0, 31.0, 12.0, EQ_Q).b0;
+        assert!(
+            (out[0] - b0 * 0.5).abs() < 1e-6,
+            "first sample after flush must start from cleared state: got {}, expected {}",
+            out[0],
+            b0 * 0.5
+        );
+        assert!(out.iter().all(|s| s.is_finite()));
     }
 
     #[test]

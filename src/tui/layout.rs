@@ -1,752 +1,728 @@
-//! Breakpoints and rectangle layout.
+//! Responsive geometry for Cloud II (UI design §3.1, §8).
 //!
-//! The layout is a pure function of the terminal size, the configuration and
-//! a few UI toggles/states, so every breakpoint and mouse hit-region can be
-//! asserted in an off-screen test without a terminal.
-//!
-//! Left pane (s): upper list / settings + lower collapsible queue panel (or a
-//! one-row queue bar). Right pane: the stage visual group = cover column
-//! (cover + info + spectrum) + lyrics column, centred horizontally and
-//! vertically as one group.
+//! Pure functions of terminal size + a few view flags, so every breakpoint
+//! can be tested without a terminal. No widget code here.
 
 use ratatui::layout::Rect;
 
-use crate::config::{Config, ProgressStyle};
-
-/// Smallest usable size.
 pub const MIN_COLS: u16 = 46;
 pub const MIN_ROWS: u16 = 12;
-/// Below this only a single line is printed.
-pub const TINY_COLS: u16 = 20;
-pub const TINY_ROWS: u16 = 5;
-/// Hard floor for a cover rectangle (cells).
-pub const COVER_MIN_COLS: u16 = 8;
-pub const COVER_MIN_ROWS: u16 = 4;
-/// Narrowest usable left pane (list / settings).
-pub const LEFT_MIN_COLS: u16 = 18;
-/// Narrowest usable right stage pane.
-pub const STAGE_MIN_COLS: u16 = 24;
-/// Vertical separator between the left pane and the stage.
-pub const DIVIDER_COLS: u16 = 1;
-/// Smallest expanded queue panel (header + 2 rows).
-pub const QUEUE_MIN_ROWS: u16 = 3;
-/// Smallest readable lyrics column.
-pub const LYRICS_MIN_COLS: u16 = 10;
-/// Comfortable upper bound for the lyrics column; extra width goes back to the
-/// cover column / symmetric margins.
-pub const LYRICS_MAX_COLS: u16 = 80;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WidthTier {
-    W1,
-    W2,
-    W3,
-    W4,
-    W5,
-    W6,
-    W7,
+/// Five size classes plus the "too small" guard (design §3.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SizeClass {
+    L,
+    M,
+    S,
+    C,
+    Xs,
+    #[default]
+    TooSmall,
 }
 
-impl WidthTier {
-    pub fn of(cols: u16) -> Self {
-        match cols {
-            c if c >= 132 => WidthTier::W1,
-            c if c >= 110 => WidthTier::W2,
-            c if c >= 96 => WidthTier::W3,
-            c if c >= 80 => WidthTier::W4,
-            c if c >= 60 => WidthTier::W5,
-            c if c >= MIN_COLS => WidthTier::W6,
-            _ => WidthTier::W7,
+impl SizeClass {
+    pub fn of(cols: u16, rows: u16) -> Self {
+        if cols < MIN_COLS || rows < MIN_ROWS {
+            Self::TooSmall
+        } else if cols >= 104 && rows >= 36 {
+            Self::L
+        } else if cols >= 88 && rows >= 26 {
+            Self::M
+        } else if cols >= 68 && rows >= 20 {
+            Self::S
+        } else if cols >= 52 && rows >= 15 {
+            Self::C
+        } else {
+            Self::Xs
         }
     }
 
-    #[allow(dead_code)]
-    pub fn index(self) -> usize {
+    pub fn label(self) -> &'static str {
         match self {
-            WidthTier::W1 => 0,
-            WidthTier::W2 => 1,
-            WidthTier::W3 => 2,
-            WidthTier::W4 => 3,
-            WidthTier::W5 => 4,
-            WidthTier::W6 => 5,
-            WidthTier::W7 => 6,
+            Self::L => "L",
+            Self::M => "M",
+            Self::S => "S",
+            Self::C => "C",
+            Self::Xs => "XS",
+            Self::TooSmall => "TOO_SMALL",
         }
     }
 
-    #[allow(dead_code)]
-    pub fn shows_volume_bar(self) -> bool {
-        matches!(self, WidthTier::W1 | WidthTier::W2 | WidthTier::W3)
+    pub fn is_wide(self) -> bool {
+        matches!(self, Self::L | Self::M | Self::S)
     }
 
-    pub fn hint_items(self) -> usize {
+    /// Content padding for full-window pages (design §3.3).
+    pub fn pad(self) -> u16 {
         match self {
-            WidthTier::W1 => 7,
-            WidthTier::W2 => 6,
-            WidthTier::W3 | WidthTier::W4 => 5,
-            WidthTier::W5 => 4,
-            _ => 2,
+            Self::L | Self::M => 3,
+            Self::S | Self::C => 2,
+            _ => 1,
         }
     }
 
-    /// Preferred cover width in cells.
-    pub fn cover_width(self) -> u16 {
+    pub fn mini_spectrum_width(self) -> u16 {
         match self {
-            WidthTier::W1 => 32,
-            WidthTier::W2 => 28,
-            WidthTier::W3 => 24,
-            WidthTier::W4 => 20,
-            WidthTier::W5 => 16,
-            WidthTier::W6 => 12,
-            WidthTier::W7 => 0,
+            Self::L => 16,
+            Self::M => 14,
+            Self::S => 10,
+            Self::C => 10,
+            Self::Xs => 6,
+            Self::TooSmall => 0,
         }
     }
 
-    /// Preferred width of the info / spectrum column when no cover is shown.
-    pub fn info_column_width(self) -> u16 {
-        match self {
-            WidthTier::W1 => 40,
-            WidthTier::W2 => 36,
-            WidthTier::W3 => 30,
-            WidthTier::W4 => 26,
-            WidthTier::W5 => 20,
-            WidthTier::W6 => 14,
-            WidthTier::W7 => 0,
-        }
+    pub fn sheet_width(self, cols: u16) -> u16 {
+        let want = match self {
+            Self::L => 44,
+            Self::M => 33,
+            Self::S | Self::C | Self::Xs => 28,
+            Self::TooSmall => 0,
+        };
+        want.min(cols)
     }
 
-    #[allow(dead_code)]
+    /// Login modal width (74 / 74 / 68 / 56 / 44).
+    pub fn login_width(self, cols: u16) -> u16 {
+        let want = match self {
+            Self::L | Self::M => 74,
+            Self::S => 68,
+            Self::C => 56,
+            _ => 44,
+        };
+        want.min(cols.saturating_sub(2)).max(20)
+    }
+
+    /// Error / confirm modal width (64-68 / 64 / 56 / 44).
+    pub fn dialog_width(self, cols: u16) -> u16 {
+        let want = match self {
+            Self::L => 68,
+            Self::M => 64,
+            Self::S => 64,
+            Self::C => 56,
+            _ => 44,
+        };
+        want.min(cols.saturating_sub(2)).max(20)
+    }
+
+    /// Command palette width (56-84).
+    pub fn palette_width(self, cols: u16) -> u16 {
+        let want = match self {
+            Self::L => 84,
+            Self::M => 76,
+            Self::S => 68,
+            Self::C => 56,
+            _ => 44,
+        };
+        want.min(cols.saturating_sub(2)).max(20)
+    }
+
+    pub fn help_columns(self) -> bool {
+        self.is_wide()
+    }
+
+    /// Stage cover size `(cols, rows)` (design §3.5).
     pub fn cover_size(self) -> (u16, u16) {
-        let width = self.cover_width();
-        (width, width / 2)
-    }
-
-    #[allow(dead_code)]
-    pub fn spectrum_cols(self) -> u16 {
         match self {
-            WidthTier::W1 => 24,
-            WidthTier::W2 => 20,
-            WidthTier::W3 => 16,
-            WidthTier::W4 => 12,
-            _ => 0,
+            Self::L => (32, 16),
+            Self::M => (24, 12),
+            Self::S => (20, 10),
+            Self::C => (16, 8),
+            Self::Xs => (10, 5),
+            Self::TooSmall => (0, 0),
         }
     }
+
+    /// Stage spectrum rows, capped per class.
+    pub fn stage_spectrum_rows(self, configured: u8) -> u16 {
+        let cap = match self {
+            Self::L => 8,
+            Self::M => 6,
+            Self::S => 5,
+            Self::C => 5,
+            Self::Xs => 4,
+            Self::TooSmall => 0,
+        };
+        (configured as u16).clamp(1, cap.max(1))
+    }
+
+    /// Home feature cards height (design §3.2).
+    pub fn cards_height(self) -> u16 {
+        match self {
+            Self::L => 8,
+            Self::M | Self::S => 7,
+            Self::C => 4,
+            Self::Xs => 3,
+            Self::TooSmall => 0,
+        }
+    }
+
+    pub fn card_count(self) -> usize {
+        match self {
+            Self::L | Self::M | Self::S => 3,
+            _ => 1,
+        }
+    }
+
+    /// Cover wall grid: `(columns, card_width, art_height, text_rows)`.
+    /// Full card height = art_height + text_rows.
+    pub fn wall_grid(self) -> (usize, u16, u16, u16) {
+        match self {
+            Self::L => (6, 16, 6, 2),
+            Self::M => (6, 12, 4, 2),
+            Self::S => (5, 10, 3, 2),
+            Self::C => (3, 12, 4, 2),
+            Self::Xs => (4, 6, 2, 0),
+            Self::TooSmall => (1, 1, 1, 0),
+        }
+    }
+
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HeightTier {
-    H1,
-    H2,
-    H3,
-    H4,
-    H5,
-}
-
-impl HeightTier {
-    pub fn of(rows: u16) -> Self {
-        match rows {
-            r if r >= 40 => HeightTier::H1,
-            r if r >= 30 => HeightTier::H2,
-            r if r >= 24 => HeightTier::H3,
-            r if r >= MIN_ROWS => HeightTier::H4,
-            _ => HeightTier::H5,
-        }
-    }
-
-    pub fn spectrum_rows(self) -> u16 {
-        match self {
-            HeightTier::H1 => 6,
-            HeightTier::H2 => 4,
-            HeightTier::H3 => 3,
-            HeightTier::H4 => 2,
-            HeightTier::H5 => 0,
-        }
-    }
-
-    pub fn info_rows(self) -> u16 {
-        match self {
-            HeightTier::H1 | HeightTier::H2 => 4,
-            HeightTier::H3 => 3,
-            _ => 2,
-        }
-    }
-}
-
-/// Toggles and panel states that change the layout without touching the
-/// configuration.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct LayoutOpts {
-    /// Cover art is enabled and has room.
-    pub cover: bool,
-    /// Spectrum is enabled and has room.
-    pub spectrum: bool,
-    /// Lyrics column is shown.
-    pub lyrics: bool,
-    /// Left pane is collapsed to its edge handle.
-    pub left_collapsed: bool,
-    /// Stage pane is collapsed to its edge handle.
-    pub stage_collapsed: bool,
-    /// Last user-chosen left width (columns).
-    pub left_pref: Option<u16>,
-    /// Queue panel expanded below the list.
-    pub queue_expanded: bool,
-    /// Last user-chosen expanded queue height (rows, including header).
-    pub queue_pref_height: Option<u16>,
-    /// Current s view hides the queue entirely (Settings / Folders).
-    pub hide_queue: bool,
-    /// Left pane shows the settings page instead of the list.
-    pub settings: bool,
+    pub stage_base: bool,
+    pub stage_show_cover: bool,
+    pub stage_show_spectrum: bool,
 }
 
-impl Default for LayoutOpts {
-    fn default() -> Self {
-        Self {
-            cover: true,
-            spectrum: true,
-            lyrics: true,
-            left_collapsed: false,
-            stage_collapsed: false,
-            left_pref: None,
-            queue_expanded: false,
-            queue_pref_height: None,
-            hide_queue: false,
-            settings: false,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct Layout {
     pub cols: u16,
     pub rows: u16,
-    pub width_tier: WidthTier,
-    pub height_tier: HeightTier,
-    pub too_small: bool,
-    pub tiny: bool,
-    pub tall_narrow: bool,
-    pub flat_wide: bool,
-    pub header: Rect,
-    pub header_stats: Option<Rect>,
-    pub sep_top: Option<Rect>,
+    pub size: SizeClass,
+    pub full: Rect,
+    /// Area above the transport bar (whole content on full pages).
     pub body: Rect,
-    /// Whole left pane (list + queue area).
-    pub left: Option<Rect>,
-    /// Upper list / settings rectangle.
-    pub list: Option<Rect>,
-    /// Expanded queue panel (header row + rows).
-    pub queue: Option<Rect>,
-    /// Draggable divider row above the expanded queue panel.
-    pub queue_divider: Option<Rect>,
-    /// One-row full-width queue bar shown while the queue is collapsed.
-    pub queue_bar: Option<Rect>,
-    pub queue_expanded: bool,
-    /// True when the current view allows the queue (All / Albums / Artists).
-    pub queue_available: bool,
-    /// Vertical divider between left pane and stage (also the edge handle when
-    /// one of the two panes is collapsed).
-    pub left_divider: Option<Rect>,
-    pub stage: Option<Rect>,
-    /// Tall-narrow bottom band (kept for compatibility; unused).
-    pub stage_band: Option<Rect>,
-    pub sep_bottom: Option<Rect>,
-    pub footer: Rect,
+    /// Full-width bottom transport (always on the home room, sheets included).
     pub transport: Rect,
-    pub progress: Option<Rect>,
-    pub ticks: Option<Rect>,
-    pub hints: Option<Rect>,
-    /// Cover rectangle; every cell inside stays `bg = Reset` with no glyph.
+    pub transport_rows: u16,
+    pub transport_content_y: u16,
+    pub transport_cover: Rect,
+    pub transport_prev: Rect,
+    pub transport_play: Rect,
+    pub transport_next: Rect,
+    pub transport_mode: Rect,
+    pub transport_volume: Rect,
+    pub transport_progress: Rect,
+    pub transport_spec: Rect,
+    pub transport_chip: Rect,
+    /// `Rect` of the stage cover when the stage is the base room.
     pub cover: Option<Rect>,
-    pub spectrum: Option<Rect>,
-    /// Track info block under the cover (or the whole info column).
-    pub info: Option<Rect>,
-    /// Lyrics column on the right side of the stage group.
-    pub lyrics: Option<Rect>,
-    /// STAGE has a tab row (legacy; always false in the new layout).
-    pub stage_tabs: bool,
-    /// Queue lives in its own rail (legacy; always false).
-    pub queue_rail: bool,
-    /// Narrow tiers use drawers (legacy; always false).
-    pub drawer: bool,
-    /// Number of visible body panes: 2 (left + stage) or 1.
-    pub columns: u8,
-    /// Left pane is currently showing the settings page.
-    pub settings: bool,
+    pub stage: Option<StageGeom>,
 }
 
 impl Layout {
-    pub fn compute(cols: u16, rows: u16, cfg: &Config, opts: LayoutOpts) -> Layout {
-        let width_tier = WidthTier::of(cols);
-        let height_tier = HeightTier::of(rows);
-        let too_small = cols < MIN_COLS || rows < MIN_ROWS;
-        let tiny = cols < TINY_COLS || rows < TINY_ROWS;
-        let tall_narrow = !too_small && rows >= 40 && cols < 80;
-        let flat_wide = !too_small && cols >= 132 && rows < 20;
+    pub fn compute(cols: u16, rows: u16, cfg_spectrum_rows: u8, opts: LayoutOpts) -> Layout {
+        let size = SizeClass::of(cols, rows);
+        let full = Rect::new(0, 0, cols, rows);
+        if size == SizeClass::TooSmall {
+            return Layout {
+                cols,
+                rows,
+                size,
+                full,
+                ..Layout::default()
+            };
+        }
+        let transport_rows = if cols >= 68 { 4 } else { 3 };
+        let ty = rows.saturating_sub(transport_rows);
+        let transport = Rect::new(0, ty, cols, transport_rows);
+        let body = Rect::new(0, 0, cols, ty);
+        let cy = ty + 1;
+        let wide = cols >= 68;
+
+        let spec_w = size.mini_spectrum_width().min(cols / 4);
+        let spec_x = cols.saturating_sub(1 + spec_w);
+        let transport_spec = Rect::new(spec_x, cy, spec_w, 1);
+        let transport_cover = Rect::new(if wide { 1 } else { 0 }, cy, 4, 2);
+
+        // Controls row: the second content row.
+        let row2 = cy + 1;
+        let (prev, play, next, mode, volume, prog, chip) = if wide {
+            let prev = Rect::new(6, row2, 3, 1);
+            let play = Rect::new(9, row2, 3, 1);
+            let next = Rect::new(12, row2, 3, 1);
+            let mode = Rect::new(16, row2, 10, 1);
+            let volume_w: u16 = if size == SizeClass::S { 7 } else { 11 };
+            let volume = Rect::new(26, row2, volume_w, 1);
+            let ctrl_end = 27 + volume_w;
+            let chip_w = if cols >= 100 { 24 } else { 20 }.min(cols / 4);
+            let chip_x = cols.saturating_sub(1 + chip_w);
+            let prog_x = ctrl_end.min(chip_x.saturating_sub(4));
+            let prog_w = chip_x.saturating_sub(1 + prog_x).max(1);
+            (
+                prev,
+                play,
+                next,
+                Some(mode),
+                Some(volume),
+                Rect::new(prog_x, row2, prog_w, 1),
+                Rect::new(chip_x, row2, chip_w, 1),
+            )
+        } else {
+            let prev = Rect::new(5, row2, 3, 1);
+            let play = Rect::new(8, row2, 3, 1);
+            let next = Rect::new(11, row2, 3, 1);
+            let chip_w = 16.min(cols / 3);
+            let chip_x = cols.saturating_sub(1 + chip_w);
+            let prog_x = 14.min(chip_x.saturating_sub(4));
+            let prog_w = chip_x.saturating_sub(1 + prog_x).max(1);
+            (
+                prev,
+                play,
+                next,
+                None,
+                None,
+                Rect::new(prog_x, row2, prog_w, 1),
+                Rect::new(chip_x, row2, chip_w, 1),
+            )
+        };
 
         let mut layout = Layout {
             cols,
             rows,
-            width_tier,
-            height_tier,
-            too_small,
-            tiny,
-            tall_narrow,
-            flat_wide,
-            header: Rect::default(),
-            header_stats: None,
-            sep_top: None,
-            body: Rect::default(),
-            left: None,
-            list: None,
-            queue: None,
-            queue_divider: None,
-            queue_bar: None,
-            queue_expanded: false,
-            queue_available: false,
-            left_divider: None,
-            stage: None,
-            stage_band: None,
-            sep_bottom: None,
-            footer: Rect::default(),
-            transport: Rect::default(),
-            progress: None,
-            ticks: None,
-            hints: None,
+            size,
+            full,
+            body,
+            transport,
+            transport_rows,
+            transport_content_y: cy,
+            transport_cover,
+            transport_prev: prev,
+            transport_play: play,
+            transport_next: next,
+            transport_mode: mode.unwrap_or_default(),
+            transport_volume: volume.unwrap_or_default(),
+            transport_progress: prog,
+            transport_spec,
+            transport_chip: chip,
             cover: None,
-            spectrum: None,
-            info: None,
-            lyrics: None,
-            stage_tabs: false,
-            queue_rail: false,
-            drawer: false,
-            columns: 0,
-            settings: false,
+            stage: None,
         };
-        if too_small {
-            return layout;
+        if opts.stage_base {
+            layout.stage = Some(stage_geometry(&layout, cfg_spectrum_rows, opts));
+            layout.cover = layout.stage.as_ref().and_then(|g| g.cover);
         }
-
-        // ---- vertical bands -------------------------------------------------
-        let stats = cfg.ui.header_stats
-            && matches!(width_tier, WidthTier::W1 | WidthTier::W2)
-            && rows >= 30;
-        let header_rows: u16 = if stats { 2 } else { 1 };
-        let progress_row = cfg.ui.progress_style != ProgressStyle::Minimal;
-        let mut hints_row = cfg.ui.show_help_hints && rows >= 16;
-        let mut ticks_row = progress_row
-            && cfg.ui.progress_style == ProgressStyle::Scale
-            && width_tier == WidthTier::W1
-            && rows >= 26;
-        let mut sep_top = 1u16;
-        let mut sep_bottom = 1u16;
-
-        let footer_rows_of = |hints: bool, ticks: bool| -> u16 {
-            1 + progress_row as u16 + hints as u16 + ticks as u16
-        };
-        let mut footer_rows = footer_rows_of(hints_row, ticks_row);
-        let mut body_rows = rows.saturating_sub(header_rows + sep_top + sep_bottom + footer_rows);
-        if body_rows < 4 {
-            sep_bottom = 0;
-            body_rows = rows.saturating_sub(header_rows + sep_top + footer_rows);
-        }
-        if body_rows < 3 {
-            hints_row = false;
-            footer_rows = footer_rows_of(hints_row, ticks_row);
-            body_rows = rows.saturating_sub(header_rows + sep_top + footer_rows);
-        }
-        if body_rows < 3 {
-            ticks_row = false;
-            footer_rows = footer_rows_of(hints_row, ticks_row);
-            body_rows = rows.saturating_sub(header_rows + sep_top + footer_rows);
-        }
-        if body_rows < 2 {
-            sep_top = 0;
-            body_rows = rows.saturating_sub(header_rows + footer_rows);
-        }
-        if body_rows < 1 {
-            layout.too_small = true;
-            return layout;
-        }
-
-        let mut y = 0u16;
-        layout.header = Rect::new(0, y, cols, 1);
-        y += 1;
-        if stats {
-            layout.header_stats = Some(Rect::new(0, y, cols, 1));
-            y += 1;
-        }
-        if sep_top == 1 {
-            layout.sep_top = Some(Rect::new(0, y, cols, 1));
-            y += 1;
-        }
-        layout.body = Rect::new(0, y, cols, body_rows);
-        y += body_rows;
-        if sep_bottom == 1 {
-            layout.sep_bottom = Some(Rect::new(0, y, cols, 1));
-            y += 1;
-        }
-        layout.footer = Rect::new(0, y, cols, rows.saturating_sub(y).max(1));
-        let mut fy = layout.footer.y;
-        layout.transport = Rect::new(0, fy, cols, 1);
-        fy += 1;
-        if progress_row {
-            layout.progress = Some(Rect::new(0, fy, cols, 1));
-            fy += 1;
-        }
-        if ticks_row {
-            layout.ticks = Some(Rect::new(0, fy, cols, 1));
-            fy += 1;
-        }
-        if hints_row {
-            layout.hints = Some(Rect::new(0, fy, cols, 1));
-        }
-
-        // ---- horizontal panes ----------------------------------------------
-        let body = layout.body;
-        if body.width == 0 || body.height == 0 {
-            layout.too_small = true;
-            return layout;
-        }
-        // Both panes collapsed is never useful: the left collapse wins so the
-        // stage stays visible (and the edge handle can drag the list back).
-        let left_collapsed = opts.left_collapsed;
-        let stage_collapsed = opts.stage_collapsed && !left_collapsed;
-
-        let mut left_rect: Option<Rect> = None;
-        let mut stage_rect: Option<Rect> = None;
-        if !left_collapsed && !stage_collapsed {
-            let max_left = body
-                .width
-                .saturating_sub(DIVIDER_COLS + STAGE_MIN_COLS)
-                .max(LEFT_MIN_COLS);
-            let left_w = opts
-                .left_pref
-                .unwrap_or_else(|| default_left_width(cols))
-                .clamp(LEFT_MIN_COLS, max_left);
-            let stage_w = body.width.saturating_sub(left_w + DIVIDER_COLS);
-            left_rect = Some(Rect::new(body.x, body.y, left_w, body.height));
-            layout.left_divider = Some(Rect::new(body.x + left_w, body.y, DIVIDER_COLS, body.height));
-            stage_rect = Some(Rect::new(body.x + left_w + DIVIDER_COLS, body.y, stage_w, body.height));
-            layout.columns = 2;
-        } else if left_collapsed {
-            // Stage takes everything except the 1-col edge handle on the left.
-            layout.left_divider = Some(Rect::new(body.x, body.y, DIVIDER_COLS, body.height));
-            stage_rect = Some(Rect::new(
-                body.x + DIVIDER_COLS,
-                body.y,
-                body.width.saturating_sub(DIVIDER_COLS),
-                body.height,
-            ));
-            layout.columns = 1;
-        } else {
-            // Stage collapsed: left pane keeps everything except the right
-            // edge handle.
-            let left_w = body.width.saturating_sub(DIVIDER_COLS);
-            left_rect = Some(Rect::new(body.x, body.y, left_w, body.height));
-            layout.left_divider = Some(Rect::new(
-                body.x + body.width.saturating_sub(DIVIDER_COLS),
-                body.y,
-                DIVIDER_COLS,
-                body.height,
-            ));
-            layout.columns = 1;
-        }
-
-        // ---- left pane internals -------------------------------------------
-        if let Some(left) = left_rect {
-            layout.left = Some(left);
-            let hide_queue = opts.hide_queue || opts.settings;
-            layout.queue_available = !hide_queue;
-            layout.settings = opts.settings;
-            if hide_queue {
-                layout.list = Some(left);
-            } else {
-                let list_min_rows = 3u16; // list header + at least two rows
-                let max_queue = left
-                    .height
-                    .saturating_sub(1 + list_min_rows)
-                    .max(QUEUE_MIN_ROWS);
-                let can_expand = left.height >= QUEUE_MIN_ROWS + 1 + 1;
-                if opts.queue_expanded && can_expand {
-                    let want = opts.queue_pref_height.unwrap_or_else(|| {
-                        ((left.height as u32 * 35) / 100).clamp(4, 12) as u16
-                    });
-                    let queue_h = want.clamp(QUEUE_MIN_ROWS, max_queue.min(left.height - 2));
-                    let queue_y = left.y + left.height - queue_h;
-                    layout.queue = Some(Rect::new(left.x, queue_y, left.width, queue_h));
-                    layout.queue_divider = Some(Rect::new(left.x, queue_y - 1, left.width, 1));
-                    layout.list = Some(Rect::new(
-                        left.x,
-                        left.y,
-                        left.width,
-                        queue_y.saturating_sub(1).saturating_sub(left.y),
-                    ));
-                    layout.queue_expanded = true;
-                } else {
-                    layout.queue_bar = Some(Rect::new(
-                        left.x,
-                        left.y + left.height.saturating_sub(1),
-                        left.width,
-                        1,
-                    ));
-                    layout.list = Some(Rect::new(
-                        left.x,
-                        left.y,
-                        left.width,
-                        left.height.saturating_sub(1),
-                    ));
-                }
-            }
-            if layout.list.map(|r| r.height == 0).unwrap_or(false) {
-                layout.list = None;
-            }
-        }
-
-        // ---- stage geometry -------------------------------------------------
-        if let Some(stage) = stage_rect {
-            layout.stage = Some(stage);
-            let (cover, spectrum, info, lyrics) =
-                stage_geometry(stage, cfg, opts, width_tier, height_tier);
-            layout.cover = cover;
-            layout.spectrum = spectrum;
-            layout.info = info;
-            layout.lyrics = lyrics;
-        }
-
         layout
     }
 
-    /// Area a modal overlay may use: the body, never the header or footer.
+    /// Area available for overlays / modals: the whole terminal.
     pub fn overlay_area(&self) -> Rect {
-        if self.body.width == 0 || self.body.height == 0 {
-            return Rect::default();
+        self.full
+    }
+
+    /// Right sheet rect from `top` down to `bottom` (default: transport top).
+    pub fn sheet_rect(&self, top: u16, bottom: u16) -> Rect {
+        let width = self.size.sheet_width(self.cols);
+        let y = top.min(bottom);
+        Rect::new(self.cols.saturating_sub(width), y, width, bottom.saturating_sub(y))
+    }
+
+    /// Centre a `want_w` x `want_h` panel on the whole terminal.
+    pub fn centered(&self, want_w: u16, want_h: u16) -> Rect {
+        let width = want_w.min(self.cols.saturating_sub(2)).max(1);
+        let height = want_h.min(self.rows.saturating_sub(2)).max(1);
+        Rect::new(
+            (self.cols.saturating_sub(width)) / 2,
+            (self.rows.saturating_sub(height)) / 2,
+            width,
+            height,
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StageGeom {
+    /// Left pane rect (`x = 0`, content rows only). Cover, spectrum and the
+    /// info block are horizontally centred inside it.
+    #[allow(dead_code)] // documented geometry asserted by the layout tests
+    pub left: Rect,
+    /// Left column x / width (= cover width; also the spectrum x).
+    #[allow(dead_code)] // documented geometry asserted by the layout tests
+    pub left_x: u16,
+    pub cover_w: u16,
+    pub cover: Option<Rect>,
+    pub spectrum: Option<Rect>,
+    /// Row where the info block starts (inside the left pane on non-XS, the
+    /// top-right compact block on XS).
+    #[allow(dead_code)] // documented geometry asserted by the layout tests
+    pub info_y: u16,
+    /// Info block rect: rows `info.y .. info.y + info.height`. Drawing and
+    /// pointer hit rects both read this rect.
+    pub info: Rect,
+    /// Right column (lyrics only).
+    pub right: Rect,
+    /// First row free for lyrics inside the right column.
+    pub right_y: u16,
+    pub hints_y: u16,
+}
+
+/// Minimum right (lyrics) pane width kept when choosing the left pane width.
+const MIN_RIGHT_PANE: u16 = 20;
+
+/// Rows reserved for the left info block: 8 on L/M/S (title, artist, source,
+/// progress, controls+mode, volume, favorite+quality, next), compact 6 on C
+/// (no source / next), 5 on XS (drawn in the top-right column).
+fn stage_info_rows(size: SizeClass, content_h: u16, cover_h: u16) -> u16 {
+    match size {
+        SizeClass::L | SizeClass::M | SizeClass::S => 8,
+        SizeClass::C => {
+            // Compact 6 rows unless the content area can hold the full 8 rows
+            // with the cover and at least one spectrum row on top.
+            if content_h >= cover_h.saturating_add(8 + 1) { 8 } else { 6 }
         }
-        self.body
-    }
-
-    pub fn is_usable(&self) -> bool {
-        !self.too_small && self.body.width > 0 && self.body.height > 0
-    }
-
-    /// Stage rectangle (column; kept as a helper for draw and hit-testing).
-    pub fn stage_rect(&self) -> Option<Rect> {
-        self.stage.or(self.stage_band)
+        SizeClass::Xs => 5,
+        SizeClass::TooSmall => 0,
     }
 }
 
-/// Default left-pane width for a terminal width.
-pub fn default_left_width(cols: u16) -> u16 {
-    let max_left = cols
-        .saturating_sub(DIVIDER_COLS + STAGE_MIN_COLS)
-        .max(LEFT_MIN_COLS);
-    (((cols as u32 * 34) / 100) as u16)
-        .clamp(20, 44)
-        .min(max_left)
-        .max(LEFT_MIN_COLS.min(max_left))
+fn stage_gap_cols(size: SizeClass) -> u16 {
+    match size {
+        SizeClass::L => 3,
+        SizeClass::M | SizeClass::S => 2,
+        SizeClass::C | SizeClass::Xs => 1,
+        SizeClass::TooSmall => 0,
+    }
 }
 
-fn stage_geometry(
-    stage: Rect,
-    cfg: &Config,
-    opts: LayoutOpts,
-    tier: WidthTier,
-    height: HeightTier,
-) -> (Option<Rect>, Option<Rect>, Option<Rect>, Option<Rect>) {
-    if stage.width == 0 || stage.height == 0 {
-        return (None, None, None, None);
-    }
-    let x_pad = if stage.width >= 20 { 1 } else { 0 };
-    let y_pad = if stage.height >= 12 { 1 } else { 0 };
-    let inner = Rect::new(
-        stage.x + x_pad,
-        stage.y + y_pad,
-        stage.width.saturating_sub(x_pad * 2),
-        stage.height.saturating_sub(y_pad * 2),
-    );
-    if inner.width == 0 || inner.height == 0 {
-        return (None, None, None, None);
-    }
-    let avail_w = inner.width;
-    let avail_h = inner.height;
+fn stage_geometry(layout: &Layout, cfg_rows: u8, opts: LayoutOpts) -> StageGeom {
+    let size = layout.size;
+    let (cw, ch) = size.cover_size();
+    let pad = size.pad();
+    let cols = layout.cols;
+    let rows = layout.rows;
+    let hints_y = rows.saturating_sub(1);
+    let xs = size == SizeClass::Xs;
+    let header_rows: u16 = if xs { 1 } else { 2 }; // playing bar (+ breadcrumb)
+    let main_y = header_rows.min(hints_y);
+    let content_h = hints_y.saturating_sub(main_y);
+    let show_cover = opts.stage_show_cover && cw > 0 && ch > 0;
 
-    let want_cover = opts.cover && cfg.graphics.cover && tier != WidthTier::W7;
-    let want_spectrum = opts.spectrum && cfg.graphics.spectrum;
-    let want_lyrics = opts.lyrics;
-
-    let mut info_rows = height.info_rows().max(1).min(avail_h);
-    let mut spec_rows = if want_spectrum {
-        height
-            .spectrum_rows()
-            .min(u16::from(cfg.graphics.spectrum_rows))
-    } else {
-        0
-    };
-    let cover_cap = cfg.graphics.cover_max_cols.max(COVER_MIN_COLS);
-
-    // Keep room for the cover by first dropping the spectrum, then shrinking
-    // the info block to its title line on very short terminals.
-    let mut cover_possible = want_cover && avail_h >= COVER_MIN_ROWS + 2;
-    if cover_possible {
-        let fits = |info: u16, spec: u16| -> bool {
-            let need = COVER_MIN_ROWS + 1 + info + if spec > 0 { 1 + spec } else { 0 };
-            avail_h >= need
+    if xs {
+        // XS (46×12): compact cover (10×5) + spectrum (10×4) on the left, the
+        // 5-row info block on the top right, lyrics below it down to hints_y.
+        let left_x = pad;
+        let cover = if show_cover {
+            Some(Rect::new(left_x, main_y, cw, ch))
+        } else {
+            None
         };
-        if !fits(info_rows, spec_rows) {
-            spec_rows = 0;
-            if !fits(info_rows, 0) {
-                info_rows = 1.min(avail_h);
-            }
-        }
-        if !fits(info_rows, spec_rows) {
-            cover_possible = false;
-        }
-    }
-    let max_cover_h = avail_h
-        .saturating_sub(info_rows)
-        .saturating_sub(if spec_rows > 0 { 1 + spec_rows } else { 0 })
-        .saturating_sub(1);
-    if cover_possible && max_cover_h < COVER_MIN_ROWS {
-        cover_possible = false;
-    }
-    let max_cover_w_by_h = max_cover_h.saturating_mul(2);
-
-    let lyrics_ok = want_lyrics && avail_w >= 16;
-    let gap: u16 = if !lyrics_ok {
-        0
-    } else if avail_w >= 80 {
-        3
-    } else if avail_w >= 34 {
-        2
-    } else {
-        1
-    };
-
-    let pref_cover = tier.cover_width().max(COVER_MIN_COLS);
-    let mut column_w: u16;
-    let mut lyrics_w: u16 = 0;
-    let mut show_cover = cover_possible;
-    let mut show_lyrics = lyrics_ok;
-
-    if lyrics_ok {
-        let min_col = 8u16.min(avail_w);
-        let room_for_lyrics = avail_w.saturating_sub(gap + LYRICS_MIN_COLS);
-        if show_cover && room_for_lyrics < COVER_MIN_COLS {
-            // Not enough width for both: keep lyrics + info, drop the cover.
-            show_cover = false;
-        }
-        if show_cover {
-            let cap = pref_cover
-                .min(max_cover_w_by_h)
-                .min(cover_cap)
-                .min(room_for_lyrics.max(COVER_MIN_COLS));
-            column_w = cap.max(COVER_MIN_COLS.min(avail_w));
-            // If the lyrics column would exceed its comfortable maximum, give
-            // surplus width back to the cover (up to the cover caps).
-            let needed = column_w.saturating_add(gap).saturating_add(LYRICS_MAX_COLS);
-            if avail_w > needed {
-                let grow = (avail_w - needed)
-                    .min(max_cover_w_by_h.min(cover_cap).saturating_sub(column_w));
-                column_w += grow;
-            }
+        let spec_y = main_y.saturating_add(cover.map(|c| c.height).unwrap_or(0));
+        let spec_cap = if opts.stage_show_spectrum {
+            size.stage_spectrum_rows(cfg_rows)
         } else {
-            let desired = tier.info_column_width().max(min_col);
-            column_w = desired.min(room_for_lyrics).max(min_col);
-        }
-        if column_w < min_col {
-            column_w = min_col;
-        }
-        let max_col = avail_w.saturating_sub(gap + LYRICS_MIN_COLS).max(min_col);
-        column_w = column_w.min(max_col);
-        lyrics_w = avail_w.saturating_sub(gap + column_w);
-        if lyrics_w > LYRICS_MAX_COLS {
-            // Grow the column to absorb the surplus (capped by cover / info
-            // width); any leftover becomes symmetric margin.
-            let cap = if show_cover {
-                max_cover_w_by_h.min(cover_cap).max(column_w)
-            } else {
-                tier.info_column_width().max(48)
-            };
-            let grow = (lyrics_w - LYRICS_MAX_COLS).min(cap.saturating_sub(column_w));
-            column_w += grow;
-            lyrics_w = (avail_w - gap - column_w).min(LYRICS_MAX_COLS).max(LYRICS_MIN_COLS);
-        }
-        if column_w + gap + lyrics_w > avail_w {
-            lyrics_w = avail_w.saturating_sub(gap + column_w);
-            if lyrics_w < LYRICS_MIN_COLS {
-                show_lyrics = false;
-                lyrics_w = 0;
-            }
-        }
-    } else {
-        show_lyrics = false;
-        if show_cover {
-            let desired = pref_cover.max(((avail_w as u32 * 40) / 100) as u16).min(cover_cap);
-            column_w = desired
-                .min(max_cover_w_by_h)
-                .min(avail_w)
-                .min(cover_cap)
-                .max(COVER_MIN_COLS.min(avail_w));
+            0
+        };
+        let spec_h = spec_cap.min(hints_y.saturating_sub(spec_y));
+        let spectrum = if spec_h > 0 {
+            Some(Rect::new(left_x, spec_y, cw, spec_h))
         } else {
-            column_w = tier.info_column_width().max(32).min(avail_w);
-        }
+            None
+        };
+        let right_x = left_x.saturating_add(cw).saturating_add(1);
+        let right_w = cols.saturating_sub(right_x.saturating_add(pad)).max(1);
+        let right = Rect::new(right_x, main_y, right_w, content_h);
+        let info_h = 5u16.min(content_h).min(right.height);
+        let info = Rect::new(right_x, main_y, right_w, info_h);
+        let right_y = main_y.saturating_add(info_h).min(hints_y);
+        return StageGeom {
+            left: Rect::new(0, main_y, right_x.min(cols), content_h),
+            left_x,
+            cover_w: cw,
+            cover,
+            spectrum,
+            info_y: info.y,
+            info,
+            right,
+            right_y,
+            hints_y,
+        };
     }
 
-    // Re-check the cover after the column width is settled.
-    if show_cover && (column_w < COVER_MIN_COLS || max_cover_h < COVER_MIN_ROWS) {
-        show_cover = false;
-    }
-    let cover_w = if show_cover { column_w } else { 0 };
+    let gap_cols = stage_gap_cols(size);
+    // Left pane ≈ 40% of the width, never narrower than the cover column plus
+    // padding; the right pane keeps at least MIN_RIGHT_PANE columns when the
+    // terminal allows it (saturating, so tiny widths never panic).
+    let desired = ((cols as u32 * 40 / 100) as u16).max(cw.saturating_add(2 * pad));
+    let floor = cw.saturating_add(2 * pad);
+    let max_left = cols
+        .saturating_sub(MIN_RIGHT_PANE.saturating_add(gap_cols).saturating_add(pad))
+        .max(floor);
+    let left_pane_w = desired
+        .min(max_left)
+        .min(cols.saturating_sub(gap_cols.saturating_add(pad)))
+        .max(1);
+    let left_x = (left_pane_w.saturating_sub(cw) / 2).max(pad.min(left_pane_w.saturating_sub(1)));
+
+    // Vertical stack: [cover][spectrum][optional blank row][info block],
+    // centred as one block inside the content area. The info block keeps its
+    // per-size row count (8 on L/M/S, 6 or 8 on C); when the content area is
+    // shorter than cover + info (C at 15–16 rows, S at 20 rows, C at 19 rows)
+    // the cover loses a few rows instead of dropping interactive info rows.
+    let info_rows = stage_info_rows(size, content_h, if show_cover { ch } else { 0 }).min(content_h);
     let cover_h = if show_cover {
-        (cover_w / 2).clamp(COVER_MIN_ROWS, max_cover_h)
+        ch.min(content_h.saturating_sub(info_rows))
     } else {
         0
     };
-    let cover_w = if show_cover { cover_w.min(cover_h * 2).max(COVER_MIN_COLS.min(cover_w)) } else { 0 };
-
-    let mut group_w = column_w;
-    if show_lyrics {
-        group_w = group_w.saturating_add(gap).saturating_add(lyrics_w);
+    let spec_cap = if opts.stage_show_spectrum {
+        size.stage_spectrum_rows(cfg_rows)
+    } else {
+        0
+    };
+    // One breathing row above the info block whenever it does not steal a
+    // spectrum row.
+    let spare = content_h as i32 - cover_h as i32 - info_rows as i32 - spec_cap as i32;
+    let mut gap = if spare > 0 { 1u16 } else { 0u16 };
+    let spec_h = spec_cap
+        .min(content_h.saturating_sub(cover_h.saturating_add(info_rows).saturating_add(gap)));
+    let media_h = cover_h.saturating_add(spec_h);
+    if media_h == 0 || info_rows == 0 {
+        gap = 0;
     }
-    let group_w = group_w.min(avail_w);
-    let x0 = inner.x + avail_w.saturating_sub(group_w) / 2;
+    let block_h = media_h.saturating_add(gap).saturating_add(info_rows);
+    let top = main_y.saturating_add(content_h.saturating_sub(block_h) / 2);
 
-    let spec_visible = spec_rows > 0
-        && info_rows + if show_cover { cover_h + 1 } else { 0 } + 1 + spec_rows <= avail_h;
-    let spec_rows = if spec_visible { spec_rows } else { 0 };
-
-    let block_h = if show_cover { cover_h + 1 } else { 0 }
-        + info_rows
-        + if spec_rows > 0 { 1 + spec_rows } else { 0 };
-    let top = inner.y + avail_h.saturating_sub(block_h) / 2;
-
-    let mut cover_rect = None;
-    let mut info_rect = None;
-    let mut spectrum_rect = None;
-    let mut cursor_y = top;
-    if show_cover {
-        let cover_x = x0 + column_w.saturating_sub(cover_w) / 2;
-        cover_rect = Some(Rect::new(cover_x, cursor_y, cover_w, cover_h));
-        cursor_y += cover_h + 1;
-    }
-    if info_rows > 0 {
-        let info_y = cursor_y.min(inner.y + avail_h.saturating_sub(1));
-        info_rect = Some(Rect::new(x0, info_y, column_w, info_rows));
-        cursor_y = info_y + info_rows;
-    }
-    if spec_rows > 0 {
-        let spec_y = cursor_y + 1;
-        if spec_y + spec_rows <= inner.y + avail_h {
-            spectrum_rect = Some(Rect::new(x0, spec_y, column_w.min(avail_w), spec_rows));
-        }
-    }
-    let lyrics_rect = if show_lyrics && lyrics_w >= 1 {
-        Some(Rect::new(
-            x0 + column_w + gap,
-            inner.y,
-            lyrics_w.min(inner.x + avail_w - (x0 + column_w + gap)),
-            avail_h,
-        ))
+    let cover = if show_cover && cover_h > 0 {
+        Some(Rect::new(left_x, top, cw, cover_h))
     } else {
         None
     };
+    let spectrum = if spec_h > 0 {
+        Some(Rect::new(left_x, top.saturating_add(cover_h), cw, spec_h))
+    } else {
+        None
+    };
+    let info_y = top
+        .saturating_add(cover_h)
+        .saturating_add(spec_h)
+        .saturating_add(gap);
+    let info_w = left_pane_w.saturating_sub(2 * pad).max(1);
+    let info = Rect::new(
+        pad,
+        info_y,
+        info_w,
+        info_rows.min(hints_y.saturating_sub(info_y)),
+    );
 
-    (cover_rect, spectrum_rect, info_rect, lyrics_rect)
+    let right_x = left_pane_w.saturating_add(gap_cols);
+    let right_w = cols.saturating_sub(right_x.saturating_add(pad)).max(1);
+    let right = Rect::new(right_x, main_y, right_w, content_h);
+    StageGeom {
+        left: Rect::new(0, main_y, left_pane_w, content_h),
+        left_x,
+        cover_w: cw,
+        cover,
+        spectrum,
+        info_y: info.y,
+        info,
+        right,
+        right_y: main_y,
+        hints_y,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stage_opts(cover: bool, spectrum: bool) -> LayoutOpts {
+        LayoutOpts {
+            stage_base: true,
+            stage_show_cover: cover,
+            stage_show_spectrum: spectrum,
+        }
+    }
+
+    #[test]
+    fn stage_l_centres_the_left_block_with_breathing_room() {
+        let l = Layout::compute(132, 44, 7, stage_opts(true, true));
+        let g = l.stage.expect("stage geometry");
+        let cover = g.cover.expect("cover");
+        let spec = g.spectrum.expect("spectrum");
+        // Left pane = 40% of 132 = 52; cover centred in it.
+        assert_eq!(g.left, Rect::new(0, 2, 52, 41));
+        assert_eq!(g.left_x, (52 - 32) / 2);
+        assert_eq!(g.cover_w, 32);
+        assert_eq!(cover, Rect::new(10, 6, 32, 16));
+        assert_eq!(spec, Rect::new(10, 22, 32, 7));
+        assert_eq!(g.info_y, 30);
+        assert_eq!(g.info.height, 8);
+        assert_eq!(g.info.width, 52 - 6);
+        assert!(g.info.height == 8);
+        // One blank row between the media block and the info block.
+        assert_eq!(g.info.y, spec.y + spec.height + 1);
+        // Vertically centred: top and bottom margins differ by at most one and
+        // the block is clearly off the top/bottom edges.
+        let top_margin = cover.y - 2;
+        let bottom_margin = g.hints_y - (g.info.y + g.info.height);
+        assert!(top_margin >= 3, "top margin {top_margin}");
+        assert!(bottom_margin >= 3, "bottom margin {bottom_margin}");
+        assert!(top_margin.abs_diff(bottom_margin) <= 1);
+        // Right pane from the content top to hints_y, gap 3, pad 3.
+        assert_eq!(g.right, Rect::new(55, 2, 74, 41));
+        assert_eq!(g.right_y, 2);
+        assert_eq!(g.hints_y, 43);
+        assert!(g.right.width >= 20);
+        // Left info block stays inside the left pane.
+        assert!(g.info.x + g.info.width <= g.left.width);
+        assert!(g.info.y + g.info.height <= g.hints_y);
+    }
+
+    #[test]
+    fn stage_breakpoints_keep_a_usable_right_pane_and_never_overlap_hints() {
+        let cases = [
+            (132u16, 44u16, 8u16),
+            (104, 36, 8),
+            (110, 30, 8),
+            (88, 26, 8),
+            (80, 24, 8),
+            (68, 20, 8),
+            (60, 20, 8),
+            (60, 19, 6),
+            (52, 17, 6),
+            (52, 15, 6),
+        ];
+        for (cols, rows, info_rows) in cases {
+            let l = Layout::compute(cols, rows, 7, stage_opts(true, true));
+            let g = l.stage.expect("stage geometry");
+            let size = SizeClass::of(cols, rows);
+            assert!(!g.right.is_empty(), "{cols}x{rows}");
+            assert!(g.right.width >= 20, "{cols}x{rows}: right width {}", g.right.width);
+            assert_eq!(g.right.y, 2, "{cols}x{rows}");
+            assert_eq!(g.right.y + g.right.height, g.hints_y, "{cols}x{rows}");
+            assert_eq!(g.hints_y, rows - 1, "{cols}x{rows}");
+            assert_eq!(g.info.height, info_rows.min(8), "{cols}x{rows} {size:?}");
+            let cover = g.cover.expect("cover");
+            let (cw, ch) = size.cover_size();
+            // The cover keeps its width and its full height whenever the
+            // content area can hold the reserved info rows; only tight C/S
+            // rows shrink the cover height (never the interactive info rows).
+            let expected_ch = ch.min(g.left.height.saturating_sub(info_rows));
+            assert_eq!((cover.width, cover.height), (cw, expected_ch), "{cols}x{rows}");
+            assert!(expected_ch > 0, "{cols}x{rows}");
+            assert!(cover.y >= g.left.y, "{cols}x{rows}");
+            assert!(cover.x + cover.width <= g.left.width, "{cols}x{rows}");
+            // Horizontal centring inside the left pane.
+            assert_eq!(cover.x, (g.left.width - cw) / 2, "{cols}x{rows}");
+            assert!(g.info.x + g.info.width <= g.left.width, "{cols}x{rows}");
+            assert!(g.info.x + g.info.width <= g.right.x, "{cols}x{rows}");
+            assert!(g.info.y + g.info.height <= g.hints_y, "{cols}x{rows}");
+            if let Some(spec) = g.spectrum {
+                assert_eq!(spec.x, cover.x, "{cols}x{rows}");
+                assert_eq!(spec.y, cover.y + cover.height, "{cols}x{rows}");
+                assert_eq!(spec.width, cover.width, "{cols}x{rows}");
+                assert!(spec.y + spec.height <= g.hints_y, "{cols}x{rows}");
+                assert!(g.info.y >= spec.y + spec.height, "{cols}x{rows}");
+            }
+            // Vertical centring of the whole left block (within one row).
+            let block_top = cover.y;
+            let block_bottom = g.info.y + g.info.height;
+            let top_margin = block_top - g.left.y;
+            let bottom_margin = g.hints_y - block_bottom;
+            assert!(top_margin.abs_diff(bottom_margin) <= 1, "{cols}x{rows}");
+            // No geometry extends outside the terminal.
+            assert!(g.right.x + g.right.width <= cols, "{cols}x{rows}");
+            assert!(cover.y + cover.height <= rows, "{cols}x{rows}");
+            assert!(g.info.y + g.info.height <= rows, "{cols}x{rows}");
+        }
+    }
+
+    #[test]
+    fn stage_c_stays_compact_and_shrinks_the_spectrum_instead_of_overflowing() {
+        let l = Layout::compute(60, 19, 7, stage_opts(true, true));
+        let g = l.stage.unwrap();
+        assert_eq!(g.left.width, 24);
+        assert_eq!(g.cover, Some(Rect::new(4, 2, 16, 8)));
+        assert_eq!(g.info.height, 6);
+        assert_eq!(g.info.y, 12);
+        assert_eq!(g.info.y + g.info.height, 18);
+        assert_eq!(g.hints_y, 18);
+        // 16 content rows: cover 8 + spectrum 2 + info 6.
+        assert_eq!(g.spectrum, Some(Rect::new(4, 10, 16, 2)));
+        assert_eq!(g.right, Rect::new(25, 2, 33, 16));
+        assert_eq!(g.right.width, 33);
+    }
+
+    #[test]
+    fn stage_tight_c_keeps_all_six_info_rows_and_both_controls() {
+        for (cols, rows, expect_cover_h) in [(52u16, 15u16, 6u16), (52, 16, 7), (52, 17, 8), (52, 19, 8)] {
+            let l = Layout::compute(cols, rows, 7, stage_opts(true, true));
+            let g = l.stage.expect("stage geometry");
+            let cover = g.cover.expect("cover");
+            assert_eq!((cover.width, cover.height), (16, expect_cover_h), "{cols}x{rows}");
+            // Compact 6-line info block always fits above hints_y, so the
+            // volume row (4) and the chip row (5) are always reachable.
+            assert_eq!(g.info.height, 6, "{cols}x{rows}");
+            assert!(g.info.y + g.info.height <= g.hints_y, "{cols}x{rows}");
+            assert_eq!(g.info.y + 5, g.hints_y - 1, "{cols}x{rows}");
+            assert!(g.right.width >= 20, "{cols}x{rows}");
+            assert!(g.right.x >= g.info.x + g.info.width, "{cols}x{rows}");
+            if let Some(spec) = g.spectrum {
+                assert!(spec.y >= cover.y + cover.height, "{cols}x{rows}");
+                assert!(spec.y + spec.height <= g.info.y, "{cols}x{rows}");
+                assert_eq!(spec.x, cover.x, "{cols}x{rows}");
+            }
+        }
+    }
+
+    #[test]
+    fn stage_smallest_s_shrinks_the_cover_one_row_to_keep_eight_info_rows() {
+        let l = Layout::compute(68, 20, 7, stage_opts(true, true));
+        let g = l.stage.unwrap();
+        assert_eq!((g.cover.unwrap().width, g.cover.unwrap().height), (20, 9));
+        assert_eq!(g.info.height, 8);
+        assert!(g.spectrum.is_none());
+        assert_eq!(g.info.y + g.info.height, g.hints_y);
+        assert_eq!(g.right, Rect::new(29, 2, 37, 17));
+    }
+
+    #[test]
+    fn stage_c_uses_the_full_info_block_when_the_cover_is_hidden() {
+        let l = Layout::compute(60, 19, 7, stage_opts(false, true));
+        let g = l.stage.unwrap();
+        assert!(g.cover.is_none());
+        assert_eq!(g.info.height, 8);
+        let spec = g.spectrum.unwrap();
+        assert!(spec.y >= g.left.y);
+        assert_eq!(spec.y, g.left.y + (g.left.height - (spec.height + 1 + g.info.height)) / 2);
+        assert!(g.info.y + g.info.height <= g.hints_y);
+    }
+
+    #[test]
+    fn stage_xs_keeps_the_compact_left_column_and_rows_for_lyrics() {
+        let l = Layout::compute(46, 12, 7, stage_opts(true, true));
+        let g = l.stage.expect("xs stage geometry");
+        assert_eq!(l.size, SizeClass::Xs);
+        assert_eq!(g.cover, Some(Rect::new(1, 1, 10, 5)));
+        assert_eq!(g.spectrum, Some(Rect::new(1, 6, 10, 4)));
+        assert_eq!(g.info, Rect::new(12, 1, 33, 5));
+        assert_eq!(g.info_y, 1);
+        assert_eq!(g.right_y, 6);
+        assert_eq!(g.hints_y, 11);
+        assert_eq!(g.right, Rect::new(12, 1, 33, 10));
+        // Lyrics get rows 6..hints_y (5 rows at 12 rows tall).
+        assert_eq!(g.hints_y - g.right_y, 5);
+        assert!(g.info.y + g.info.height <= g.right_y);
+        assert!(g.right.x + g.right.width <= 46);
+    }
+
+    #[test]
+    fn hiding_the_cover_recentres_the_spectrum() {
+        let with = Layout::compute(132, 44, 7, stage_opts(true, true));
+        let without = Layout::compute(132, 44, 7, stage_opts(false, true));
+        let gw = with.stage.unwrap();
+        let gn = without.stage.unwrap();
+        assert!(gn.cover.is_none());
+        let spec = gn.spectrum.unwrap();
+        assert_eq!(spec.width, gw.spectrum.unwrap().width);
+        assert_eq!(spec.x, (gn.left.width - spec.width) / 2);
+        // Whole block (spectrum + gap + info) is centred.
+        let top_margin = spec.y - gn.left.y;
+        let bottom_margin = gn.hints_y - (gn.info.y + gn.info.height);
+        assert!(top_margin.abs_diff(bottom_margin) <= 1);
+        assert!(spec.y > 2, "spectrum moved off the top edge: {}", spec.y);
+        assert!(gn.info.y > gn.left.y);
+    }
 }

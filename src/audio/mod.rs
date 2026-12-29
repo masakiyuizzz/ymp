@@ -35,6 +35,7 @@ pub mod compat;
 pub mod decoder;
 pub mod dsp;
 pub mod engine;
+pub mod eq;
 pub mod output;
 pub mod render;
 pub mod replaygain;

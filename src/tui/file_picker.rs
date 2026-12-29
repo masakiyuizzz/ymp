@@ -953,6 +953,16 @@ pub fn resolve_path_input(
 
 // ---- geometry / hit-testing ----------------------------------------------
 
+/// Mini picker preview column thresholds: the preview appears when the body is
+/// at least 54 columns wide and 4 rows tall, and the list keeps at least 24
+/// columns (56-col panel -> inner 54; 72-col panel -> inner 70).
+const MINI_PREVIEW_MIN_BODY_WIDTH: u16 = 54;
+const MINI_PREVIEW_MIN_BODY_HEIGHT: u16 = 4;
+const MINI_PREVIEW_MIN_LIST_WIDTH: u16 = 24;
+/// Minimum size of the Kitty preview image rectangle inside the preview column.
+const MINI_PREVIEW_MIN_COLS: u16 = 8;
+const MINI_PREVIEW_MIN_ROWS: u16 = 2;
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PickerGeometry {
     pub content: Rect,
@@ -1022,6 +1032,25 @@ impl PickerGeometry {
 /// Compute every rectangle the picker paints and hit-tests inside. The one
 /// function is shared by drawing and mouse routing.
 pub fn geometry(rect: Rect, state: &FilePicker, lang: Lang) -> PickerGeometry {
+    geometry_impl(rect, state, lang, false)
+}
+
+/// Mini in-settings upload picker layout: identical row allocation to
+/// [`geometry`], but the sidebar is dropped and the right-hand preview column
+/// is enabled from a narrower body so the 56-column (inner 54) and 72-column
+/// (inner 70) panels get a real preview. XS panels (inner ~40) fall back to a
+/// full-width list with no preview.
+#[allow(dead_code)]
+pub fn mini_geometry(rect: Rect, state: &FilePicker, lang: Lang) -> PickerGeometry {
+    geometry_impl(rect, state, lang, true)
+}
+
+fn geometry_impl(
+    rect: Rect,
+    state: &FilePicker,
+    lang: Lang,
+    mini: bool,
+) -> PickerGeometry {
     let content = Rect::new(
         rect.x.saturating_add(1),
         rect.y.saturating_add(2),
@@ -1088,21 +1117,37 @@ pub fn geometry(rect: Rect, state: &FilePicker, lang: Lang) -> PickerGeometry {
     }
     let mut list_x = geom.body.x;
     let mut list_right = geom.body.x + geom.body.width;
-    if geom.body.width >= 64 {
-        let sw = (geom.body.width / 6)
-            .clamp(14, 18)
-            .min(geom.body.width.saturating_sub(12));
-        if sw >= 8 {
-            geom.sidebar = Some(Rect::new(geom.body.x, geom.body.y, sw, geom.body.height));
-            list_x = geom.body.x + sw + 1;
+    if mini {
+        // Mini upload panel: no sidebar; preview column on the right when the
+        // body is wide and tall enough and the list keeps at least 24 columns.
+        if geom.body.width >= MINI_PREVIEW_MIN_BODY_WIDTH
+            && geom.body.height >= MINI_PREVIEW_MIN_BODY_HEIGHT
+        {
+            let pw = ((geom.body.width as u32 * 30 / 100) as u16).clamp(14, 22);
+            let list_w = geom.body.width.saturating_sub(pw).saturating_sub(1);
+            if list_w >= MINI_PREVIEW_MIN_LIST_WIDTH {
+                let px = geom.body.x + geom.body.width - pw;
+                geom.preview = Some(Rect::new(px, geom.body.y, pw, geom.body.height));
+                list_right = px.saturating_sub(1);
+            }
         }
-    }
-    if geom.body.width >= 72 && geom.body.height >= 3 {
-        let pw = ((geom.body.width as u32 * 30 / 100) as u16).clamp(22, 38);
-        if list_right.saturating_sub(list_x) >= pw + 13 {
-            let px = geom.body.x + geom.body.width - pw;
-            geom.preview = Some(Rect::new(px, geom.body.y, pw, geom.body.height));
-            list_right = px.saturating_sub(1);
+    } else {
+        if geom.body.width >= 64 {
+            let sw = (geom.body.width / 6)
+                .clamp(14, 18)
+                .min(geom.body.width.saturating_sub(12));
+            if sw >= 8 {
+                geom.sidebar = Some(Rect::new(geom.body.x, geom.body.y, sw, geom.body.height));
+                list_x = geom.body.x + sw + 1;
+            }
+        }
+        if geom.body.width >= 72 && geom.body.height >= 3 {
+            let pw = ((geom.body.width as u32 * 30 / 100) as u16).clamp(22, 38);
+            if list_right.saturating_sub(list_x) >= pw + 13 {
+                let px = geom.body.x + geom.body.width - pw;
+                geom.preview = Some(Rect::new(px, geom.body.y, pw, geom.body.height));
+                list_right = px.saturating_sub(1);
+            }
         }
     }
     geom.list = Rect::new(
@@ -1112,6 +1157,36 @@ pub fn geometry(rect: Rect, state: &FilePicker, lang: Lang) -> PickerGeometry {
         geom.body.height,
     );
     geom
+}
+
+/// Rectangle (terminal cells) inside the preview column reserved for the Kitty
+/// preview image. Everything above it in the preview column is text (title,
+/// selected name and, when there is room, a compact meta line) and must never
+/// overlap this area. Returns None when there is no preview column.
+pub fn preview_image_rect(geom: &PickerGeometry) -> Option<Rect> {
+    let preview = geom.preview?;
+    let text_rows = preview_text_rows(preview);
+    if preview.width < MINI_PREVIEW_MIN_COLS + 2 || preview.height < text_rows + MINI_PREVIEW_MIN_ROWS
+    {
+        return None;
+    }
+    let width = preview.width - 2;
+    let height = preview.height - text_rows;
+    if width < MINI_PREVIEW_MIN_COLS || height < MINI_PREVIEW_MIN_ROWS {
+        return None;
+    }
+    Some(Rect::new(preview.x + 1, preview.y + text_rows, width, height))
+}
+
+/// Number of text rows kept above the preview image inside a preview column:
+/// 2 rows (title + name) when the column is only 4 rows tall, otherwise 3 rows
+/// (title + name + compact meta/kind line) so the image keeps at least 2 rows.
+fn preview_text_rows(preview: Rect) -> u16 {
+    if preview.height >= 5 {
+        3
+    } else {
+        2
+    }
 }
 
 /// Sidebar quick-location row rectangles (row 0 is the section title).
@@ -1175,9 +1250,26 @@ pub fn hint_buttons(geom: &PickerGeometry, state: &FilePicker, lang: Lang) -> Ve
     out
 }
 
-/// Hit-test a pointer against the picker rectangle.
+/// Hit-test a pointer against the full picker rectangle (geometry()).
 pub fn hit(rect: Rect, state: &FilePicker, lang: Lang, x: u16, y: u16) -> PickerHit {
     let geom = geometry(rect, state, lang);
+    hit_with_geom(&geom, state, lang, x, y)
+}
+
+/// Hit-test a pointer against the mini upload picker (mini_geometry()).
+#[allow(dead_code)]
+pub fn hit_mini(rect: Rect, state: &FilePicker, lang: Lang, x: u16, y: u16) -> PickerHit {
+    let geom = mini_geometry(rect, state, lang);
+    hit_with_geom(&geom, state, lang, x, y)
+}
+
+fn hit_with_geom(
+    geom: &PickerGeometry,
+    state: &FilePicker,
+    lang: Lang,
+    x: u16,
+    y: u16,
+) -> PickerHit {
     if !in_rect(geom.content, x, y) {
         return PickerHit::Outside;
     }
@@ -1237,3 +1329,331 @@ pub fn hit(rect: Rect, state: &FilePicker, lang: Lang, x: u16, y: u16) -> Picker
     }
     PickerHit::Body
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn fixture() -> (tempfile::TempDir, FilePicker) {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("alpha.png"), b"x").unwrap();
+        fs::write(dir.path().join("beta.jpg"), b"yy").unwrap();
+        fs::create_dir_all(dir.path().join("photos")).unwrap();
+        let state = FilePicker::new(PickerMode::Image, dir.path(), Lang::Cn);
+        (dir, state)
+    }
+
+    #[test]
+    fn mini_geometry_reserves_preview_at_wide_sizes_and_keeps_xs_full_width_list() {
+        let (_dir, state) = fixture();
+
+        // 72x18 panel (inner 70): preview 21 cols, list 48, no sidebar.
+        let rect = Rect::new(10, 5, 72, 18);
+        let g = mini_geometry(rect, &state, Lang::Cn);
+        assert!(g.sidebar.is_none());
+        let body = g.body;
+        assert_eq!(body.width, 70);
+        assert_eq!(body.height, 13);
+        let preview = g.preview.expect("wide mini panel gets a preview column");
+        assert_eq!(preview.width, 21);
+        assert_eq!(preview.height, body.height);
+        assert_eq!(preview.x, body.x + body.width - 21);
+        assert_eq!(preview.y, body.y);
+        assert_eq!(g.list.x, body.x);
+        assert_eq!(g.list.y, body.y);
+        assert_eq!(g.list.width, 48);
+        assert_eq!(g.list.height, body.height);
+        assert_eq!(
+            g.list.x + g.list.width + 1,
+            preview.x,
+            "one separator column between list and preview"
+        );
+        assert_eq!(g.hints.height, 1);
+        assert_eq!(g.hints.y, g.content.y + g.content.height - 1);
+
+        // 56x16 panel (inner 54): preview 16 cols, list 37 cols.
+        let rect = Rect::new(4, 3, 56, 16);
+        let g = mini_geometry(rect, &state, Lang::Cn);
+        assert!(g.sidebar.is_none());
+        assert_eq!(g.body.width, 54);
+        let preview = g.preview.expect("56-col mini panel gets a preview column");
+        assert_eq!(preview.width, 16);
+        assert_eq!(preview.y, g.body.y);
+        assert_eq!(preview.height, g.body.height);
+        assert_eq!(g.list.x, g.body.x);
+        assert_eq!(g.list.width, 37);
+        assert_eq!(g.list.x + g.list.width + 1, preview.x);
+        assert_eq!(preview.x + preview.width, g.body.x + g.body.width);
+
+        // 42x8 panel (inner 40): no preview, list spans the body.
+        let rect = Rect::new(2, 1, 42, 8);
+        let g = mini_geometry(rect, &state, Lang::Cn);
+        assert!(g.sidebar.is_none());
+        assert!(g.preview.is_none());
+        assert_eq!(g.list.x, g.body.x);
+        assert_eq!(g.list.width, g.body.width);
+        assert_eq!(g.list.height, g.body.height);
+        assert_eq!(g.hints.height, 1);
+
+        // Wide but too short body (72x8 -> body height 3): no preview column.
+        let g = mini_geometry(Rect::new(0, 0, 72, 8), &state, Lang::Cn);
+        assert_eq!(g.body.height, 3);
+        assert!(g.preview.is_none());
+        assert!(g.sidebar.is_none());
+        assert_eq!(g.list.width, g.body.width);
+    }
+
+    #[test]
+    fn mini_geometry_never_overlaps_and_respects_minimums_for_panel_range() {
+        let (_dir, state) = fixture();
+        for width in [42u16, 46, 50, 54, 56, 60, 64, 68, 72] {
+            for height in [8u16, 9, 10, 12, 16, 18] {
+                let rect = Rect::new(3, 2, width, height);
+                let g = mini_geometry(rect, &state, Lang::Cn);
+                assert!(g.sidebar.is_none(), "mini never shows a sidebar");
+                assert!(g.content.x >= rect.x && g.content.y >= rect.y);
+                if let Some(p) = g.preview {
+                    assert!(p.width >= 14 && p.width <= 22, "preview width {}", p.width);
+                    assert!(g.list.width >= 24, "list keeps >= 24 cols");
+                    assert_eq!(g.list.x, g.body.x);
+                    assert_eq!(g.list.y, g.body.y);
+                    assert_eq!(g.list.height, g.body.height);
+                    assert_eq!(g.list.x + g.list.width + 1, p.x);
+                    assert_eq!(p.x + p.width, g.body.x + g.body.width);
+                    assert_eq!(p.y, g.body.y);
+                    assert_eq!(p.height, g.body.height);
+                    assert!(p.height >= 4);
+                    let img = preview_image_rect(&g).expect("preview image rect");
+                    assert!(img.width >= 8 && img.height >= 2);
+                    assert!(img.x > p.x && img.x + img.width < p.x + p.width);
+                    let expected_rows = if p.height >= 5 { 3 } else { 2 };
+                    assert_eq!(img.y, p.y + expected_rows);
+                    assert_eq!(img.y + img.height, p.y + p.height);
+                } else {
+                    assert_eq!(g.list.x, g.body.x);
+                    assert_eq!(g.list.width, g.body.width);
+                    assert_eq!(g.list.height, g.body.height);
+                }
+                // 56-col panel has inner 54 (>= 54); height >= 9 leaves body >= 4.
+                if width >= 56 && height >= 9 {
+                    assert!(g.preview.is_some(), "width={width} height={height}");
+                } else {
+                    assert!(g.preview.is_none(), "width={width} height={height}");
+                }
+                assert_eq!(g.hints.height, 1);
+                assert_eq!(g.hints.y, g.content.y + g.content.height - 1);
+            }
+        }
+    }
+
+    #[test]
+    fn preview_image_rect_sits_below_text_rows_and_is_none_without_preview() {
+        let (_dir, state) = fixture();
+
+        let g = mini_geometry(Rect::new(10, 5, 72, 18), &state, Lang::Cn);
+        let p = g.preview.unwrap();
+        let img = preview_image_rect(&g).expect("72x18 preview image rect");
+        assert_eq!(img, Rect::new(p.x + 1, p.y + 3, 19, 10));
+
+        let g = mini_geometry(Rect::new(4, 3, 56, 16), &state, Lang::Cn);
+        let p = g.preview.unwrap();
+        let img = preview_image_rect(&g).expect("56x16 preview image rect");
+        assert_eq!(img, Rect::new(p.x + 1, p.y + 3, 14, 8));
+
+        let g = mini_geometry(Rect::new(2, 1, 42, 8), &state, Lang::Cn);
+        assert!(preview_image_rect(&g).is_none());
+
+        // 4-row preview column: only title + name above the image.
+        let short = PickerGeometry {
+            preview: Some(Rect::new(1, 2, 14, 4)),
+            ..PickerGeometry::default()
+        };
+        assert_eq!(
+            preview_image_rect(&short),
+            Some(Rect::new(2, 4, 12, 2))
+        );
+        // Too small preview columns yield no image rectangle.
+        let narrow = PickerGeometry {
+            preview: Some(Rect::new(1, 2, 9, 6)),
+            ..PickerGeometry::default()
+        };
+        assert!(preview_image_rect(&narrow).is_none());
+        let flat = PickerGeometry {
+            preview: Some(Rect::new(1, 2, 14, 3)),
+            ..PickerGeometry::default()
+        };
+        assert!(preview_image_rect(&flat).is_none());
+    }
+
+    #[test]
+    fn mini_and_full_geometry_share_row_allocation_and_full_layout_is_unchanged() {
+        let (_dir, mut state) = fixture();
+        let cases = [
+            (Rect::new(0, 0, 72, 18), false, false),
+            (Rect::new(4, 3, 56, 16), false, false),
+            (Rect::new(2, 1, 42, 8), false, false),
+            (Rect::new(0, 0, 72, 18), true, false),
+            (Rect::new(4, 3, 56, 16), true, true),
+        ];
+        for (rect, filter, error) in cases {
+            state.filter = LineEdit::default();
+            state.input = PickerInput::None;
+            state.error = None;
+            if filter {
+                state.filter.text = "a".to_string();
+                state.filter.cursor = 1;
+                state.input = PickerInput::Filter;
+                state.apply_filter(Lang::Cn);
+            }
+            if error {
+                state.error = Some("boom".to_string());
+            }
+            let full = geometry(rect, &state, Lang::Cn);
+            let mini = mini_geometry(rect, &state, Lang::Cn);
+            assert_eq!(mini.content, full.content);
+            assert_eq!(mini.top, full.top);
+            assert_eq!(mini.path_button, full.path_button);
+            assert_eq!(mini.filter_row, full.filter_row);
+            assert_eq!(mini.error_row, full.error_row);
+            assert_eq!(mini.error_in_hints, full.error_in_hints);
+            assert_eq!(mini.body, full.body);
+            assert_eq!(mini.hints, full.hints);
+            assert!(mini.sidebar.is_none());
+        }
+
+        // Full picker behavior kept: 72x18 body width 70 still shows a sidebar
+        // and no preview; 80x24 shows both.
+        state.filter = LineEdit::default();
+        state.input = PickerInput::None;
+        state.error = None;
+        let full72 = geometry(Rect::new(0, 0, 72, 16), &state, Lang::Cn);
+        assert!(full72.sidebar.is_some());
+        assert!(full72.preview.is_none());
+        let full80 = geometry(Rect::new(0, 0, 80, 24), &state, Lang::Cn);
+        assert_eq!(full80.sidebar.map(|r| r.width), Some(14));
+        assert_eq!(full80.preview.map(|r| r.width), Some(23));
+
+        let mini80 = mini_geometry(Rect::new(0, 0, 80, 24), &state, Lang::Cn);
+        assert!(mini80.sidebar.is_none());
+        assert_eq!(mini80.preview.map(|r| r.width), Some(22));
+        assert_eq!(mini80.list.width, 78 - 22 - 1);
+    }
+
+    #[test]
+    fn hit_mini_uses_mini_geometry_and_full_hit_is_unchanged() {
+        let (_dir, mut state) = fixture();
+        let rect = Rect::new(4, 3, 56, 16);
+        let lang = Lang::Cn;
+        let geom = mini_geometry(rect, &state, lang);
+        let list = geom.list;
+        let preview = geom.preview.expect("56x16 has a preview");
+        let total = state.entries.len();
+        assert!(total >= 2);
+        assert!(geom.sidebar.is_none());
+
+        // List rows hit-test to the visible row indices.
+        let visible = list.height as usize;
+        let start = selection_window(state.scroll, state.sel, visible, total);
+        for offset in 0..visible {
+            let hit = hit_mini(rect, &state, lang, list.x, list.y + offset as u16);
+            let index = start + offset;
+            if index < total {
+                assert_eq!(hit, PickerHit::Row(index), "offset {offset}");
+            } else {
+                assert_eq!(hit, PickerHit::Body, "offset {offset}");
+            }
+        }
+
+        // Clicking the preview column or its separator is Body in mini layout,
+        // while the full picker (unchanged) treats that column as list rows.
+        let preview_y = preview.y + 1;
+        let preview_x = preview.x + 2;
+        assert_eq!(hit_mini(rect, &state, lang, preview_x, preview_y), PickerHit::Body);
+        assert_eq!(
+            hit_mini(rect, &state, lang, preview.x - 1, preview_y),
+            PickerHit::Body
+        );
+        assert_eq!(
+            hit(rect, &state, lang, preview_x, preview_y),
+            PickerHit::Row(start + 1),
+            "full picker at 56 cols has no preview column"
+        );
+        assert_eq!(
+            hit(rect, &state, lang, preview.x - 1, preview_y),
+            PickerHit::Row(start + 1)
+        );
+
+        // Hint buttons and path button use the shared rectangles.
+        let buttons = hint_buttons(&geom, &state, lang);
+        let cancel = buttons
+            .iter()
+            .find(|b| b.action == PickerButton::Cancel)
+            .expect("cancel hint button");
+        assert_eq!(
+            hit_mini(rect, &state, lang, cancel.rect.x, cancel.rect.y),
+            PickerHit::CancelButton
+        );
+        let primary = buttons
+            .iter()
+            .find(|b| b.action == PickerButton::Primary)
+            .expect("primary hint button");
+        assert_eq!(
+            hit_mini(rect, &state, lang, primary.rect.x, primary.rect.y),
+            PickerHit::PrimaryButton
+        );
+        let text_x = geom.hint_text_x(&buttons);
+        assert!(text_x < geom.hints.x + geom.hints.width, "hint text column is inside the hints row");
+        assert_eq!(
+            hit_mini(rect, &state, lang, text_x, geom.hints.y),
+            PickerHit::Body
+        );
+        let path_button = geom.path_button.expect("path button");
+        assert_eq!(
+            hit_mini(rect, &state, lang, path_button.x, path_button.y),
+            PickerHit::PathButton
+        );
+        assert_eq!(hit_mini(rect, &state, lang, rect.x, rect.y), PickerHit::Outside);
+
+        // Filter row + error row shift the list consistently for both layouts.
+        state.filter.text = "a".to_string();
+        state.filter.cursor = 1;
+        state.input = PickerInput::Filter;
+        state.apply_filter(lang);
+        state.error = Some("boom".to_string());
+        let geom = mini_geometry(rect, &state, lang);
+        let filter_row = geom.filter_row.expect("filter row");
+        assert_eq!(
+            hit_mini(rect, &state, lang, filter_row.x, filter_row.y),
+            PickerHit::FilterInput
+        );
+        let error_row = geom.error_row.expect("error row");
+        assert_eq!(
+            hit_mini(rect, &state, lang, error_row.x, error_row.y),
+            PickerHit::Body
+        );
+        let list = geom.list;
+        let total = state.entries.len();
+        let start = selection_window(state.scroll, state.sel, list.height as usize, total);
+        assert_eq!(
+            hit_mini(rect, &state, lang, list.x, list.y),
+            PickerHit::Row(start)
+        );
+        assert_eq!(
+            hit(rect, &state, lang, list.x, list.y),
+            PickerHit::Row(start)
+        );
+        // Hints stay the last content row even with filter + error rows.
+        assert_eq!(geom.hints.height, 1);
+        assert_eq!(geom.hints.y, geom.content.y + geom.content.height - 1);
+
+        // Path input mode claims the top row in mini layout too.
+        state.input = PickerInput::Path;
+        let geom = mini_geometry(rect, &state, lang);
+        assert_eq!(
+            hit_mini(rect, &state, lang, geom.top.x, geom.top.y),
+            PickerHit::PathInput
+        );
+    }
+}
+
